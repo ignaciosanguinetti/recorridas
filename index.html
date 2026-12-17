@@ -241,7 +241,7 @@ function reflejarPendientes(p) {
 var pila = [];
 function ir(vista, params) { pila.push({ v: vista, p: params || {} }); pintar(); window.scrollTo(0, 0); }
 function volver() { var t = pila[pila.length - 1]; if (t && t.salir) { try { t.salir(); } catch (e) {} } pila.pop(); if (!pila.length) pila.push({ v: 'inicio', p: {} }); pintar(); }
-$('atras').onclick = volver;
+$('atras').onclick = volver; (function () { var x0 = null, y0 = 0; document.addEventListener('touchstart', function (e) { var t = e.touches[0], tag = (e.target.tagName || '').toLowerCase(); x0 = (e.touches.length === 1 && pila.length > 1 && t.clientX < window.innerWidth * 0.4 && tag !== 'textarea' && tag !== 'input' && tag !== 'select' && tag !== 'audio') ? t.clientX : null; y0 = t.clientY; }, { passive: true }); document.addEventListener('touchend', function (e) { if (x0 === null) return; var t = e.changedTouches[0], dx = t.clientX - x0, dy = Math.abs(t.clientY - y0); x0 = null; if (dx > 80 && dy < dx * 0.5) volver(); }, { passive: true }); })();
 function cabecera(titulo, accionTxt, accionFn) {
   $('titulo').textContent = titulo;
   $('atras').style.display = pila.length > 1 ? '' : 'none';
