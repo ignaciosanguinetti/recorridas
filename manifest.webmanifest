@@ -1,0 +1,11 @@
+{
+  "name": "Recorridas",
+  "short_name": "Recorridas",
+  "display": "standalone",
+  "background_color": "#f6f7f8",
+  "theme_color": "#2f5d3a",
+  "icons": [
+    { "src": "icono-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "icono-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
