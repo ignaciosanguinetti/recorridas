@@ -167,7 +167,7 @@ function cuantosPendientesSubir() {
 function actualizarBarra() {
   var n = cuantosPendientesSubir();
   $('punto').className = 'punto' + (navigator.onLine ? ' on' : '');
-  $('estadoRed').textContent = (navigator.onLine ? 'Con señal' : 'Sin señal') + ' · ' + (n ? n + ' cosas sin subir' : 'todo subido') + ' · ' + fechaTxt(fecha);
+  $('estadoRed').textContent = (navigator.onLine ? 'Con señal' : 'Sin señal') + ' · ' + (n ? n + ' cosas sin subir' : 'todo subido') + ' · ' + fechaTxt(fecha) + (navigator.serviceWorker && navigator.serviceWorker.controller ? ' · lista sin señal' : ' · preparando sin señal');
   $('btnSubir').style.display = n ? '' : 'none';
 }
 var subiendo = false, subT = null;
@@ -735,7 +735,7 @@ function achicar(file) {
 
 /* ================= Arranque ================= */
 pila.push({ v: 'inicio', p: {} });
-if ('serviceWorker' in navigator) { navigator.serviceWorker.register('sw.js').catch(function () {}); }
+if ('serviceWorker' in navigator) { navigator.serviceWorker.register('sw.js').catch(function () {}); navigator.serviceWorker.addEventListener('controllerchange', function () { actualizarBarra(); }); }
 abrirIDB().then(function () {
   pintar();
   if (navigator.storage && navigator.storage.persist) { try { navigator.storage.persist(); } catch (e) {} }
