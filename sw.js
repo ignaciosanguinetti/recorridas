@@ -16,7 +16,7 @@ self.addEventListener('fetch', function (e) {
   e.respondWith(caches.open(CACHE).then(function (c) {
     return c.match(req, { ignoreSearch: true }).then(function (guardado) {
       var red = fetch(req).then(function (res) { if (res && res.ok) c.put(req, res.clone()); return res; }).catch(function () { return guardado; });
-      return guardado || red;
+      if (req.mode === 'navigate' && guardado) { return Promise.race([red, new Promise(function (ok) { setTimeout(function () { ok(guardado); }, 2500); })]).then(function (res) { return (res && res.ok) ? res : guardado; }); } return guardado || red;
     });
   }));
 });
