@@ -1,8 +1,11 @@
 // Guarda la app en el teléfono para que abra sin señal.
-var CACHE = 'recorridas-v1';
+var CACHE = 'recorridas-v2';
 var ARCHIVOS = ['./', 'index.html', 'manifest.webmanifest', 'upload-93a5dba87780732d.png', 'upload-f49221115924fad6.png', 'upload-73d579c65779d87d.png'];
+// El visor de PDF pesa casi 2 MB: si con señal floja no baja, la app se instala igual y el visor queda para después.
+var VISOR = ['pdf.min.mjs', 'pdf.worker.min.mjs'];
+function frescos(l) { return l.map(function (u) { return new Request(u, { cache: 'reload' }); }); }
 self.addEventListener('install', function (e) {
-  e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(ARCHIVOS); }).then(function () { return self.skipWaiting(); }));
+  e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(frescos(ARCHIVOS)).then(function () { return c.addAll(frescos(VISOR)).catch(function () {}); }); }).then(function () { return self.skipWaiting(); }));
 });
 self.addEventListener('activate', function (e) {
   e.waitUntil(caches.keys().then(function (ks) {

@@ -59,6 +59,12 @@
   #toast.ver { opacity:.92; }
   .reco { background:#f9fafb; border:1px solid var(--borde); border-radius:10px; padding:8px; margin-top:8px; }
   .gris { color:var(--gris); }
+  .enDrive { display:flex; align-items:center; justify-content:center; height:100%; font-size:13px; color:var(--gris); text-align:center; }
+  #hojas { overflow-x:auto; -webkit-overflow-scrolling:touch; margin:0 -12px; }
+  .hojaPdf { background:#fff; margin:0 0 10px; box-shadow:0 1px 4px rgba(0,0,0,.18); }
+  .hojaPdf canvas { display:block; width:100%; height:100%; }
+  .zoom { position:fixed; right:12px; bottom:calc(16px + env(safe-area-inset-bottom)); z-index:6; display:flex; gap:8px; }
+  .zoom button { width:48px; height:48px; font-size:24px; border-radius:50%; box-shadow:0 1px 5px rgba(0,0,0,.3); }
 </style>
 </head>
 <body>
@@ -84,31 +90,48 @@ function guardarDatosLocal() { datos.rev = Date.now(); datosDirty = true; escrib
 function guardarRegsLocal() { escribir(LS_REGS, regs); actualizarBarra(); programarSubida(); }
 
 var idb = null;
-function abrirIDB() {
+function abrirBase(nombre, crear) {
   return new Promise(function (ok) {
     try {
-      var r = indexedDB.open('recorridas', 1);
-      r.onupgradeneeded = function () { r.result.createObjectStore('adj'); };
-      r.onsuccess = function () { idb = r.result; ok(); };
-      r.onerror = function () { ok(); };
-    } catch (e) { ok(); }
+      var r = indexedDB.open(nombre, 1);
+      r.onupgradeneeded = function () { crear(r.result); };
+      r.onsuccess = function () { ok(r.result); };
+      r.onerror = function () { ok(null); };
+    } catch (e) { ok(null); }
+  });
+}
+function abrirIDB() {
+  return abrirBase('recorridas', function (b) { b.createObjectStore('adj'); }).then(function (b) {
+    idb = b; if (b) b.onclose = function () { if (idb === b) idb = null; };
   });
 }
 var memAdj = {};
 function putAdj(id, dataUrl) {
   return new Promise(function (ok) {
-    if (!idb) { memAdj[id] = dataUrl; return ok(); }
-    var tx = idb.transaction('adj', 'readwrite'); tx.objectStore('adj').put(dataUrl, id);
-    tx.oncomplete = function () { ok(); }; tx.onerror = function () { memAdj[id] = dataUrl; ok(); };
+    var listo = false;
+    // Si no entra en la base queda en memoria hasta que suba. Hay que avisar, porque se pierde al cerrar la app.
+    function aMemoria() { if (listo) return; listo = true; memAdj[id] = dataUrl; toast('No se pudo guardar en el teléfono. No cierres la app hasta que suba.'); ok(); }
+    (idb ? Promise.resolve() : abrirIDB()).then(function () {
+      if (!idb) return aMemoria();
+      var tx = idb.transaction('adj', 'readwrite'); tx.objectStore('adj').put(dataUrl, id);
+      tx.oncomplete = function () { if (!listo) { listo = true; ok(); } }; tx.onerror = aMemoria; tx.onabort = aMemoria;
+    }).catch(function () { idb = null; aMemoria(); });
   });
 }
-function getAdj(id) {
-  return new Promise(function (ok) {
-    if (!idb) return ok(memAdj[id] || null);
-    var r = idb.transaction('adj').objectStore('adj').get(id);
-    r.onsuccess = function () { ok(r.result || memAdj[id] || null); }; r.onerror = function () { ok(memAdj[id] || null); };
-  });
+// Devuelve el adjunto, o null si de verdad no está. Si la base no se puede leer da error: no es lo mismo que no estar.
+function leerAdj(id) {
+  if (memAdj[id]) return Promise.resolve(memAdj[id]);
+  function pedir() {
+    return new Promise(function (ok, mal) {
+      if (!idb) return mal(new Error('sin base'));
+      var r = idb.transaction('adj').objectStore('adj').get(id);
+      r.onsuccess = function () { ok(r.result || null); }; r.onerror = function () { mal(r.error); };
+    });
+  }
+  return pedir().catch(function () { return abrirIDB().then(pedir); })
+    .catch(function () { var er = new Error('no se pudo leer del teléfono, sigue pendiente'); er.local = true; throw er; });
 }
+function getAdj(id) { return leerAdj(id).catch(function () { return null; }); }
 function delAdj(id) { delete memAdj[id]; if (idb) { try { idb.transaction('adj', 'readwrite').objectStore('adj').delete(id); } catch (e) {} } }
 
 /* ================= Utilidades ================= */
@@ -140,11 +163,11 @@ var conf = leer(LS_CONF) || {};
   if (q.k || q.u) escribir(LS_CONF, conf);
 })();
 var GAS = !!(conf.k && conf.u);
-function llamar(fn) {
-  var args = Array.prototype.slice.call(arguments, 1);
+function llamar(fn) { return llamarCon(90000, fn, Array.prototype.slice.call(arguments, 1)); }
+function llamarCon(espera, fn, args) {
   if (!GAS) return Promise.reject(new Error('falta conectar con Drive'));
   var ctl = window.AbortController ? new AbortController() : null;
-  var t = ctl ? setTimeout(function () { ctl.abort(); }, 90000) : null;
+  var t = ctl ? setTimeout(function () { ctl.abort(); }, espera) : null;
   return fetch(conf.u, { method: 'POST', body: JSON.stringify({ k: conf.k, fn: fn, args: args }), signal: ctl ? ctl.signal : undefined })
     .then(function (res) { return res.json(); })
     .then(function (j) { clearTimeout(t); if (!j.ok) { var er = new Error(j.error === 'clave' ? 'la clave no coincide' : j.error); er.srv = j.error !== 'clave'; throw er; } return j.r; },
@@ -160,7 +183,7 @@ function cuantosPendientesSubir() {
   var n = datosDirty ? 1 : 0;
   Object.keys(regs).forEach(function (k) {
     var r = regs[k]; if (r.dirty) n++;
-    (r.entradas || []).forEach(function (e) { (e.adjuntos || []).forEach(function (a) { if (!a.subido) n++; }); });
+    (r.entradas || []).forEach(function (e) { (e.adjuntos || []).forEach(function (a) { if (!a.subido && !a.perdido) n++; }); });
   });
   return n;
 }
@@ -168,7 +191,7 @@ function actualizarBarra() {
   var n = cuantosPendientesSubir();
   $('punto').className = 'punto' + (navigator.onLine ? ' on' : '');
   if (subiendo && n > progTotal) progTotal = n;
-  var estado = subiendo && n ? 'subiendo ' + Math.min(progTotal, progTotal - n + 1) + ' de ' + progTotal + ', no bloquees la pantalla' : (n ? n + ' cosas sin subir' : 'todo subido');
+  var estado = subiendo && n ? 'subiendo ' + Math.min(progTotal, progTotal - n + 1) + ' de ' + progTotal + ', no bloquees la pantalla' : (n ? n + ' cosas sin subir' : 'todo subido') + (bajaTotal ? ' · bajando informe ' + bajaVa + ' de ' + bajaTotal : '');
   $('estadoRed').textContent = (navigator.onLine ? 'Con señal' : 'Sin señal') + ' · ' + estado + ' · ' + fechaTxt(fecha) + (navigator.serviceWorker && navigator.serviceWorker.controller ? ' · lista sin señal' : ' · preparando sin señal');
   $('btnSubir').style.display = n ? '' : 'none';
 }
@@ -194,12 +217,12 @@ function subir(manual) {
   if (!navigator.onLine && !manual) return;
   clearTimeout(reT);
   progTotal = cuantosPendientesSubir();
-  if (!progTotal) { actualizarBarra(); if (manual) toast('Todo subido a Drive'); return; }
+  if (!progTotal) { actualizarBarra(); sincronizarInformes(); if (manual) toast('Todo subido a Drive'); return; }
   subiendo = true; pantallaPrendida(true); actualizarBarra();
   if (manual) toast('Subiendo. Dejá la pantalla prendida hasta que termine.');
   var cadena = Promise.resolve();
   var fallo = null;
-  function seguir(err) { if (err && err.srv) { fallo = err; return; } throw err; }
+  function seguir(err) { if (err && (err.srv || err.local)) { fallo = err; return; } throw err; }
   if (datosDirty) {
     var rev0 = datos.rev;
     cadena = cadena.then(function () { return llamar('guardarDatos', JSON.stringify(datos)); })
@@ -211,9 +234,10 @@ function subir(manual) {
     cadena = cadena.then(function () { return subirRegistroSiCambio(r); }).then(null, seguir);
     (r.entradas || []).forEach(function (e) {
       (e.adjuntos || []).forEach(function (a) {
-        if (a.subido) return;
-        cadena = cadena.then(function () { return getAdj(a.id); }).then(function (du) {
-          if (!du) { a.subido = true; a.perdido = true; guardarRegsLocal(); return; }
+        if (a.subido || a.perdido) return;
+        cadena = cadena.then(function () { return leerAdj(a.id); }).then(function (du) {
+          // No está en el teléfono: no se da por subido, se avisa en el inicio.
+          if (!du) { a.perdido = true; guardarRegsLocal(); if (pila[pila.length - 1].v === 'inicio') pintar(); return; }
           var b64 = du.slice(du.indexOf(',') + 1);
           return llamar('subirArchivo', { empresa: r.empresa, fecha: r.fecha, nombre: a.nombre, mime: a.mime, descripcion: a.estrella ? 'va al informe' : '' }, b64)
             .then(function () { a.subido = true; guardarRegsLocal(); });
@@ -226,6 +250,7 @@ function subir(manual) {
   cadena.then(function () {
     subiendo = false; reintentos = 0; pantallaPrendida(false); actualizarBarra();
     if (manual || progTotal > 1) toast(fallo ? 'Algo no se pudo subir: ' + fallo.message : 'Todo subido a Drive');
+    sincronizarInformes();
   }).catch(function (err) {
     subiendo = false; pantallaPrendida(false); actualizarBarra();
     if (manual) toast('Se cortó la subida. Sigo probando sola.');
@@ -235,7 +260,7 @@ function subir(manual) {
   });
 }
 window.addEventListener('online', function () { actualizarBarra(); subir(); });
-document.addEventListener('visibilitychange', function () { if (!document.hidden && cuantosPendientesSubir()) { reintentos = 0; subir(); } });
+document.addEventListener('visibilitychange', function () { if (!document.hidden) { reintentos = 0; subir(); } });
 window.addEventListener('offline', actualizarBarra);
 setInterval(function () { if (cuantosPendientesSubir()) subir(); }, 60000);
 $('btnSubir').onclick = function () { subir(true); };
@@ -248,6 +273,235 @@ function traerDatos() {
     if (datosDirty) return; // hay cambios del teléfono sin subir, mandan esos
     if (!datosDirty || (srv.rev || 0) > (datos.rev || 0)) { datos = srv; escribir(LS_DATOS, datos); }
   }).catch(function () {});
+}
+
+/* ================= Adjuntos que no se encontraron ================= */
+function cadaAdjunto(fn) {
+  Object.keys(regs).forEach(function (k) { var r = regs[k]; (r.entradas || []).forEach(function (e) { (e.adjuntos || []).forEach(function (a) { fn(a, r); }); }); });
+}
+// Versiones anteriores daban por subido lo que no podían leer. Si el archivo sigue en el teléfono, vuelve a quedar pendiente.
+function revisarPerdidos() {
+  var cadena = Promise.resolve(), cambio = false;
+  cadaAdjunto(function (a) {
+    if (!a.perdido) return;
+    cadena = cadena.then(function () { return leerAdj(a.id); }).then(function (du) {
+      if (du) { delete a.perdido; delete a.avisado; a.subido = false; cambio = true; }
+      else if (a.subido) { a.subido = false; cambio = true; }
+    }).catch(function () {});
+  });
+  return cadena.then(function () { if (cambio) guardarRegsLocal(); });
+}
+
+/* ================= Liberar espacio ================= */
+var DIAS_GUARDADO = 30, liberando = false;
+function paraLiberar() {
+  var d = new Date(); d.setDate(d.getDate() - DIAS_GUARDADO); d.setMinutes(d.getMinutes() - d.getTimezoneOffset());
+  var limite = d.toISOString().slice(0, 10), lista = [];
+  cadaAdjunto(function (a, r) { if (r.fecha < limite && a.subido && !a.perdido && !a.borrado && !r.dirty) lista.push({ a: a, r: r }); });
+  return lista;
+}
+// Borra del teléfono solo lo que Drive confirma que tiene. Las notas escritas no se tocan.
+function liberarEspacio() {
+  if (liberando) return;
+  if (!navigator.onLine) return toast('Hace falta señal para confirmar que está todo en Drive');
+  if (subiendo) return toast('Esperá a que termine de subir');
+  var lista = paraLiberar();
+  if (!confirm('Se borran del teléfono hasta ' + lista.length + ' fotos y audios de más de ' + DIAS_GUARDADO + ' días que ya están en Drive. Las notas quedan. ¿Seguir?')) return;
+  liberando = true; toast('Confirmando con Drive...');
+  var grupos = {}, borrados = 0, peso = 0, cadena = Promise.resolve();
+  lista.forEach(function (x) { var k = x.r.empresa + '|' + x.r.fecha; (grupos[k] = grupos[k] || []).push(x); });
+  Object.keys(grupos).forEach(function (k) {
+    var g = grupos[k];
+    cadena = cadena.then(function () { return llamar('verificarArchivos', g[0].r.empresa, g[0].r.fecha, g.map(function (x) { return x.a.nombre; })); }).then(function (hay) {
+      var c = Promise.resolve();
+      g.forEach(function (x) {
+        if (hay.indexOf(x.a.nombre) < 0) return;
+        c = c.then(function () { return leerAdj(x.a.id); }).then(function (du) {
+          peso += du ? du.length * 0.75 : 0; delAdj(x.a.id); x.a.borrado = true; borrados++;
+        });
+      });
+      return c;
+    });
+  });
+  cadena.then(function () {
+    var quedan = lista.length - borrados;
+    toast('Se borraron ' + borrados + ' (' + Math.round(peso / 1048576) + ' MB).' + (quedan ? ' Quedaron ' + quedan + ' que no encontré en Drive.' : ''));
+  }, function (e) {
+    toast(e.message === 'fn' ? 'Falta publicar la versión nueva en Apps Script' : 'Se cortó. Se borraron ' + borrados + ', el resto sigue en el teléfono.');
+  }).then(function () { liberando = false; escribir(LS_REGS, regs); if (pila[pila.length - 1].v === 'inicio') pintar(); });
+}
+
+/* ================= Informes en PDF ================= */
+// Van en una base aparte para no tocar la de fotos y audios sin subir.
+var MAX_INFORME = 25 * 1024 * 1024, CADA_CUANTO = 5 * 60000;
+var bdInf = null, informes = [], tengoInf = {}, bajandoInf = false, bajaVa = 0, bajaTotal = 0, ultimaLista = 0;
+function abrirInformes() {
+  return abrirBase('recorridas-informes', function (b) { b.createObjectStore('pdf'); b.createObjectStore('meta'); }).then(function (b) {
+    bdInf = b; if (!b) return;
+    b.onclose = function () { if (bdInf === b) bdInf = null; };
+    return pedirInf('meta', 'lista').then(function (m) { if (m) { informes = m.informes || []; tengoInf = m.tengo || {}; } });
+  }).catch(function () {});
+}
+function conInf(modo, fn) {
+  function una() {
+    return new Promise(function (ok, mal) {
+      if (!bdInf) return mal(new Error('sin base'));
+      var tx = bdInf.transaction(['pdf', 'meta'], modo), r = fn(tx);
+      tx.oncomplete = function () { ok(r && r.result); }; tx.onerror = tx.onabort = function () { mal(tx.error || new Error('base')); };
+    });
+  }
+  return una().catch(function (e) {
+    if (bdInf && e && e.name === 'QuotaExceededError') throw e;
+    return abrirBase('recorridas-informes', function (b) { b.createObjectStore('pdf'); b.createObjectStore('meta'); }).then(function (b) { bdInf = b; return una(); });
+  });
+}
+function pedirInf(almacen, clave) { return conInf('readonly', function (tx) { return tx.objectStore(almacen).get(clave); }); }
+function metaInf() { return { informes: informes, tengo: tengoInf }; }
+function guardadoInf(i) { return tengoInf[i.id] === i.mod; }
+function claveEmp(s) {
+  s = String(s || '').replace(/[\\\/:*?"<>|#%]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80).toLowerCase();
+  return s.normalize ? s.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : s;
+}
+function informesDe(e) {
+  var k = claveEmp(e.nombre);
+  return informes.filter(function (i) { return claveEmp(i.empresa) === k; })
+    .sort(function (a, b) { return a.fecha < b.fecha ? 1 : a.fecha > b.fecha ? -1 : b.mod - a.mod; });
+}
+function bajarInforme(i) {
+  return llamarCon(240000, 'bajarInforme', [i.id]).then(function (b64) {
+    var s = atob(b64), u = new Uint8Array(s.length); for (var n = 0; n < s.length; n++) u[n] = s.charCodeAt(n);
+    if (s.slice(0, 1024).indexOf('%PDF') < 0) { var er = new Error('el PDF llegó mal'); er.srv = true; throw er; }
+    var tengo = JSON.parse(JSON.stringify(tengoInf)); tengo[i.id] = i.mod;
+    return conInf('readwrite', function (tx) { tx.objectStore('pdf').put(u.buffer, i.id); tx.objectStore('meta').put({ informes: informes, tengo: tengo }, 'lista'); })
+      .then(function () { tengoInf[i.id] = i.mod; });
+  });
+}
+// Con señal: pide la lista a Drive y baja de a uno los que faltan. Primero siempre sube lo cargado.
+function sincronizarInformes(ya) {
+  if (!GAS || !bdInf || bajandoInf || subiendo || !navigator.onLine) return;
+  if (!ya && Date.now() - ultimaLista < CADA_CUANTO) return;
+  bajandoInf = true;
+  llamar('listarInformes').then(function (lista) {
+    if (!Array.isArray(lista)) return;
+    var estan = {}; lista.forEach(function (i) { estan[i.id] = 1; });
+    var sobran = Object.keys(tengoInf).filter(function (id) { return !estan[id]; });
+    informes = lista; sobran.forEach(function (id) { delete tengoInf[id]; });
+    ultimaLista = Date.now();
+    return conInf('readwrite', function (tx) { sobran.forEach(function (id) { tx.objectStore('pdf').delete(id); }); tx.objectStore('meta').put(metaInf(), 'lista'); }).then(function () {
+      refrescarInformes(); guardarVisor();
+      var faltan = lista.filter(function (i) { return !guardadoInf(i) && i.tam <= MAX_INFORME; }).sort(function (a, b) { return a.fecha < b.fecha ? 1 : -1; });
+      var cadena = Promise.resolve(); bajaTotal = faltan.length;
+      faltan.forEach(function (i, n) {
+        cadena = cadena.then(function () {
+          if (subiendo || !navigator.onLine) throw new Error('pausa'); // la subida tiene prioridad; sigue al terminar
+          bajaVa = n + 1; actualizarBarra();
+          return bajarInforme(i).then(refrescarInformes, function (e) { if (!e.srv) throw e; });
+        });
+      });
+      return cadena;
+    });
+  }).catch(function (e) { ultimaLista = e && e.srv ? Date.now() : 0; })
+    .then(function () { bajandoInf = false; bajaTotal = 0; actualizarBarra(); });
+}
+// Deja el visor guardado aunque no haya entrado al instalar la app.
+function guardarVisor() { ['pdf.min.mjs', 'pdf.worker.min.mjs'].forEach(function (a) { fetch(a).catch(function () {}); }); }
+
+var verTodosInf = false;
+function refrescarInformes() {
+  var top = pila[pila.length - 1], cont = $('informes');
+  if (!cont || top.v !== 'empresa') return;
+  var x = buscar(top.p.eid); if (!x.e) return;
+  var lista = informesDe(x.e), h = '<h2>Informes</h2>';
+  if (!lista.length) h += '<div class="vacio">Todavía no hay informes. Van en tu Drive, en Recorridas app / ' + esc(x.e.nombre) + ' / Informes.</div>';
+  (verTodosInf ? lista : lista.slice(0, 5)).forEach(function (i) {
+    h += '<button class="item" data-inf="' + esc(i.id) + '">' + fechaTxt(i.fecha) + '<small style="overflow-wrap:anywhere">' + esc(i.nombre) + '</small>' +
+      (guardadoInf(i) ? '' : '<small style="color:var(--ambar)">' + (i.tam > MAX_INFORME ? 'Muy pesado para el teléfono, abrilo desde Drive' : 'Falta bajar') + '</small>') + '</button>';
+  });
+  if (!verTodosInf && lista.length > 5) h += '<button class="btn" id="todosInf" style="width:100%">Ver todos (' + lista.length + ')</button>';
+  cont.innerHTML = h;
+  if ($('todosInf')) $('todosInf').onclick = function () { verTodosInf = true; refrescarInformes(); };
+  Array.prototype.forEach.call(cont.querySelectorAll('[data-inf]'), function (b) {
+    b.onclick = function () {
+      var i = informes.filter(function (y) { return y.id === b.dataset.inf; })[0]; if (!i) return;
+      if (guardadoInf(i)) return ir('informe', { id: i.id });
+      if (i.tam > MAX_INFORME) return toast('Es muy pesado para el teléfono. Abrilo desde Drive.');
+      if (!navigator.onLine) return toast('Todavía no se bajó. Hace falta señal.');
+      toast('Bajando el informe...');
+      bajarInforme(i).then(function () {
+        refrescarInformes(); var t = pila[pila.length - 1];
+        if (t.v === 'empresa' && t.p.eid === x.e.id) ir('informe', { id: i.id });
+      }).catch(function () { toast('No se pudo bajar el informe'); });
+    };
+  });
+}
+
+/* ================= Vista: informe ================= */
+var visor = null;
+function cerrarVisor() { if (visor) { var v = visor; visor = null; v.cerrar(); } }
+function vInforme(p, entrada) {
+  cerrarVisor();
+  var i = informes.filter(function (y) { return y.id === p.id; })[0]; if (!i) return volver();
+  var archivo = null, pdf = null, obs = null, hojas = [], zoom = 1;
+  var yo = visor = { cerrar: function () { if (obs) obs.disconnect(); hojas.forEach(soltar); if (pdf) pdf.destroy(); } };
+  entrada.salir = cerrarVisor;
+  cabecera('Informe ' + fechaTxt(i.fecha), 'Compartir', function () {
+    if (!archivo) return toast('Esperá a que abra');
+    if (navigator.canShare && navigator.canShare({ files: [archivo] })) { navigator.share({ files: [archivo] }).catch(function () {}); return; }
+    var u = URL.createObjectURL(archivo), a = document.createElement('a'); a.href = u; a.download = archivo.name; a.click(); setTimeout(function () { URL.revokeObjectURL(u); }, 60000);
+  });
+  $('app').innerHTML = '<div class="vacio" id="abriendo">Abriendo...</div><div id="hojas"></div><div class="zoom"><button class="btn" id="zMenos">−</button><button class="btn" id="zMas">+</button></div>';
+  function ancho() { return Math.floor(document.documentElement.clientWidth * zoom); }
+  function soltar(h) { if (h.tarea) { h.tarea.cancel(); h.tarea = null; } h.d.innerHTML = ''; h.lista = 0; }
+  function medir(h) { h.d.style.width = ancho() + 'px'; h.d.style.height = Math.round(ancho() * h.prop) + 'px'; }
+  // Dibuja solo las hojas que están a la vista, para no llenar la memoria del teléfono.
+  function dibujar(h) {
+    if (h.lista === zoom || h.pidiendo) return;
+    h.pidiendo = true;
+    pdf.getPage(h.n).then(function (pg) {
+      h.pidiendo = false; if (visor !== yo || !h.cerca) return;
+      var base = pg.getViewport({ scale: 1 }); h.prop = base.height / base.width; medir(h);
+      var px = Math.min(ancho() * Math.min(window.devicePixelRatio || 1, 3), 2400);
+      var vp = pg.getViewport({ scale: px / base.width }), c = document.createElement('canvas');
+      c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+      soltar(h); h.lista = zoom; h.d.appendChild(c);
+      h.tarea = pg.render({ canvasContext: c.getContext('2d'), viewport: vp });
+      return h.tarea.promise.then(function () { h.tarea = null; });
+    }).catch(function (e) { h.pidiendo = false; if (e && e.name !== 'RenderingCancelledException') h.lista = 0; });
+  }
+  function cambiarZoom(z) {
+    if (!pdf || z < 1 || z > 3) return;
+    var y = window.scrollY / zoom, cont = $('hojas'), x = cont.scrollLeft / zoom; zoom = z;
+    hojas.forEach(medir); window.scrollTo(0, y * zoom); cont.scrollLeft = x * zoom;
+    hojas.forEach(function (h) { if (h.cerca) dibujar(h); });
+  }
+  $('zMenos').onclick = function () { cambiarZoom(zoom - 0.5); };
+  $('zMas').onclick = function () { cambiarZoom(zoom + 0.5); };
+  pedirInf('pdf', i.id).then(function (buf) {
+    if (visor !== yo) return;
+    if (!buf) { delete tengoInf[i.id]; ultimaLista = 0; throw new Error('El informe no está en el teléfono. Con señal se vuelve a bajar.'); }
+    archivo = new File([buf], i.nombre + '.pdf', { type: 'application/pdf' });
+    return import('./pdf.min.mjs').then(function (lib) {
+      lib.GlobalWorkerOptions.workerSrc = new URL('pdf.worker.min.mjs', location.href).href;
+      return lib.getDocument({ data: new Uint8Array(buf.slice(0)), isEvalSupported: false }).promise;
+    }).then(function (doc) {
+      if (visor !== yo) { doc.destroy(); return; }
+      pdf = doc;
+      return doc.getPage(1).then(function (pg) {
+        if (visor !== yo) return;
+        var v = pg.getViewport({ scale: 1 }); $('abriendo').remove();
+        obs = new IntersectionObserver(function (es) {
+          es.forEach(function (o) { var h = hojas[+o.target.dataset.n - 1]; h.cerca = o.isIntersecting; if (h.cerca) dibujar(h); else soltar(h); });
+        }, { rootMargin: '800px 0px' });
+        for (var n = 1; n <= doc.numPages; n++) {
+          var d = document.createElement('div'); d.className = 'hojaPdf'; d.dataset.n = n;
+          var h = { n: n, d: d, prop: v.height / v.width }; hojas.push(h); medir(h); $('hojas').appendChild(d); obs.observe(d);
+        }
+      });
+    });
+  }).catch(function (e) {
+    if (visor !== yo || !$('abriendo')) return;
+    $('abriendo').textContent = archivo ? 'No se pudo mostrar acá. Tocá Compartir para abrirlo con otra app.' : e.message;
+  });
 }
 
 /* ================= Registro del día por lote ================= */
@@ -275,7 +529,7 @@ var grabador = null, oyente = null;
 var VOZ = window.SpeechRecognition || window.webkitSpeechRecognition || null, LS_TRANS = 'rec_transcribir';
 function ir(vista, params) { pila.push({ v: vista, p: params || {} }); pintar(); window.scrollTo(0, 0); }
 function volver() { var t = pila[pila.length - 1]; if (t && t.salir) { try { t.salir(); } catch (e) {} } pila.pop(); if (!pila.length) pila.push({ v: 'inicio', p: {} }); pintar(); }
-$('atras').onclick = volver; (function () { var x0 = null, y0 = 0; document.addEventListener('touchstart', function (e) { var t = e.touches[0], tag = (e.target.tagName || '').toLowerCase(); x0 = (e.touches.length === 1 && pila.length > 1 && t.clientX < window.innerWidth * 0.4 && tag !== 'textarea' && tag !== 'input' && tag !== 'select' && tag !== 'audio') ? t.clientX : null; y0 = t.clientY; }, { passive: true }); document.addEventListener('touchend', function (e) { if (x0 === null) return; var t = e.changedTouches[0], dx = t.clientX - x0, dy = Math.abs(t.clientY - y0); x0 = null; if (dx > 80 && dy < dx * 0.5) volver(); }, { passive: true }); })();
+$('atras').onclick = volver; (function () { var x0 = null, y0 = 0; document.addEventListener('touchstart', function (e) { var t = e.touches[0], tag = (e.target.tagName || '').toLowerCase(); x0 = (e.touches.length === 1 && pila.length > 1 && t.clientX < window.innerWidth * 0.4 && tag !== 'textarea' && tag !== 'input' && tag !== 'select' && tag !== 'audio' && !(e.target.closest && e.target.closest('#hojas') && $('hojas').scrollWidth > $('hojas').clientWidth)) ? t.clientX : null; y0 = t.clientY; }, { passive: true }); document.addEventListener('touchend', function (e) { if (x0 === null) return; var t = e.changedTouches[0], dx = t.clientX - x0, dy = Math.abs(t.clientY - y0); x0 = null; if (dx > 80 && dy < dx * 0.5) volver(); }, { passive: true }); })();
 function cabecera(titulo, accionTxt, accionFn) {
   $('titulo').textContent = titulo;
   $('atras').style.display = pila.length > 1 ? '' : 'none';
@@ -285,7 +539,7 @@ function cabecera(titulo, accionTxt, accionFn) {
 function pintar() {
   var top = pila[pila.length - 1];
   top.salir = null;
-  ({ inicio: vInicio, empresa: vEmpresa, campo: vCampo, recorrida: vRecorrida, sumar: vSumarLote, hoja: vNota, lote: vLote, nota: vNota })[top.v](top.p, top);
+  ({ inicio: vInicio, empresa: vEmpresa, campo: vCampo, recorrida: vRecorrida, sumar: vSumarLote, hoja: vNota, lote: vLote, nota: vNota, informe: vInforme })[top.v](top.p, top);
   actualizarBarra();
 }
 
@@ -295,6 +549,8 @@ function vInicio() {
   cabecera('Recorridas');
   var h = '';
   if (!GAS) h += '<div class="aviso">Esta app todavía no está conectada con tu Drive. Lo que cargues queda guardado en el teléfono. <button class="btn peq" id="conectar">Conectar</button></div>';
+  var perd = []; cadaAdjunto(function (a, r) { if (a.perdido && !a.avisado) perd.push({ a: a, r: r }); });
+  if (perd.length) h += '<div class="aviso">No encontré en el teléfono estas fotos o audios, y no se subieron:<br>' + perd.slice(0, 8).map(function (x) { return esc(fechaTxt(x.r.fecha) + ' · ' + x.r.campo + ' · ' + x.r.lote + ' (' + x.a.tipo + ')'); }).join('<br>') + (perd.length > 8 ? '<br>y ' + (perd.length - 8) + ' más' : '') + '<br><button class="btn peq" id="okPerd" style="margin-top:6px">Entendido</button></div>';
   if (!datos.empresas.length) h += '<div class="vacio">Todavía no hay empresas cargadas. Con señal se bajan solas de tu Drive, o podés agregar una abajo.</div>';
   datos.empresas.forEach(function (e) {
     var nl = 0; e.campos.forEach(function (c) { nl += c.lotes.length; });
@@ -302,8 +558,12 @@ function vInicio() {
     h += '<button class="item" data-e="' + e.id + '">' + esc(e.nombre) + '<small>' + e.campos.length + ' campo' + (e.campos.length === 1 ? '' : 's') + ' · ' + nl + ' lotes' + (ult ? ' · cargado el ' + fechaTxt(ult) : '') + '</small></button>';
   });
   h += '<button class="btn grande" id="nuevaE">+ Agregar empresa</button>';
+  var lib = paraLiberar().length;
+  if (lib && GAS) h += '<button class="btn grande" id="liberar">Liberar espacio<small class="sub">' + lib + ' fotos y audios ya subidos, de más de ' + DIAS_GUARDADO + ' días</small></button>';
   $('app').innerHTML = h;
-  Array.prototype.forEach.call(document.querySelectorAll('[data-e]'), function (b) { b.onclick = function () { ir('empresa', { eid: b.dataset.e }); }; });
+  if ($('okPerd')) $('okPerd').onclick = function () { perd.forEach(function (x) { x.a.avisado = true; }); escribir(LS_REGS, regs); pintar(); };
+  if ($('liberar')) $('liberar').onclick = liberarEspacio;
+  Array.prototype.forEach.call(document.querySelectorAll('[data-e]'), function (b) { b.onclick = function () { verTodosInf = false; ir('empresa', { eid: b.dataset.e }); }; });
   if ($('conectar')) $('conectar').onclick = conectar;
   $('nuevaE').onclick = function () {
     var n = prompt('Nombre de la empresa'); if (!n) return;
@@ -337,8 +597,9 @@ function vEmpresa(p) {
     });
     h += '<button class="btn" data-vc="' + c.id + '" style="width:100%">Lotes del campo (' + c.lotes.length + ')</button>';
   });
-  h += '<button class="btn grande" id="nuevoC" style="margin-top:18px">+ Agregar campo</button>';
+  h += '<button class="btn grande" id="nuevoC" style="margin-top:18px">+ Agregar campo</button><div id="informes"></div>';
   $('app').innerHTML = h;
+  refrescarInformes();
   Array.prototype.forEach.call(document.querySelectorAll('[data-nr]'), function (b) { b.onclick = function () { ir('recorrida', { eid: e.id, cid: b.dataset.nr, fecha: hoyISO() }); }; });
   Array.prototype.forEach.call(document.querySelectorAll('[data-rc]'), function (b) { b.onclick = function () { var s = b.dataset.rc.split('|'); ir('recorrida', { eid: e.id, cid: s[0], fecha: s[1] }); }; });
   Array.prototype.forEach.call(document.querySelectorAll('[data-vc]'), function (b) { b.onclick = function () { ir('campo', { eid: e.id, cid: b.dataset.vc }); }; });
@@ -687,13 +948,15 @@ function vNota(p, entrada) {
     en.adjuntos.filter(function (a) { return a.tipo === 'foto'; }).forEach(function (a) {
       var d = document.createElement('div'); d.className = 'foto';
       d.innerHTML = '<img alt=""><button class="estrella' + (a.estrella ? ' on' : '') + '">★</button><button class="x">✕</button>';
-      getAdj(a.id).then(function (du) { if (du) d.querySelector('img').src = du; });
+      if (a.borrado) d.querySelector('img').outerHTML = '<div class="enDrive">Está en Drive</div>';
+      else getAdj(a.id).then(function (du) { if (du) d.querySelector('img').src = du; });
       d.querySelector('.estrella').onclick = function () { a.estrella = !a.estrella; r.dirty = true; guardarRegsLocal(); pintarFotos(); };
       d.querySelector('.x').onclick = function () { if (!confirm('¿Sacar esta foto?')) return; delAdj(a.id); en.adjuntos = en.adjuntos.filter(function (y) { return y !== a; }); r.dirty = true; guardarRegsLocal(); pintarFotos(); };
       cont.appendChild(d);
     });
   }
-  function nombreFoto(a) { return x.c.nombre + ' - ' + x.l.nombre + ' - ' + a.hora + ' foto ' + a.n + ' ' + a.id.slice(-4) + '.jpg'; }
+  function nombreAdj(fin) { return (x.c.nombre + ' - ' + x.l.nombre).slice(0, 76 - fin.length) + ' - ' + fin; }
+  function nombreFoto(a) { return nombreAdj(a.hora + ' foto ' + a.n + ' ' + a.id.slice(-4) + '.jpg'); }
   function agregarFotos(files) {
     var lista = Array.prototype.slice.call(files || []);
     var cadena = Promise.resolve();
@@ -718,7 +981,8 @@ function vNota(p, entrada) {
     en.adjuntos.filter(function (a) { return a.tipo === 'audio'; }).forEach(function (a) {
       var d = document.createElement('div'); d.className = 'audio';
       d.innerHTML = '<audio controls preload="none"></audio><button class="btn peq rojo">✕</button>';
-      getAdj(a.id).then(function (du) { if (du) d.querySelector('audio').src = du; });
+      if (a.borrado) d.querySelector('audio').outerHTML = '<div class="crece gris">Audio guardado en Drive</div>';
+      else getAdj(a.id).then(function (du) { if (du) d.querySelector('audio').src = du; });
       d.querySelector('button').onclick = function () { if (!confirm('¿Borrar este audio?')) return; delAdj(a.id); en.adjuntos = en.adjuntos.filter(function (y) { return y !== a; }); r.dirty = true; guardarRegsLocal(); pintarAudios(); };
       cont.appendChild(d);
     });
@@ -789,7 +1053,7 @@ function vNota(p, entrada) {
         var fr = new FileReader();
         fr.onload = function () {
           var n = en.adjuntos.filter(function (a) { return a.tipo === 'audio'; }).length + 1;
-          var aid = uid(); var a = { id: aid, tipo: 'audio', mime: tipo.split(';')[0], subido: false, nombre: x.c.nombre + ' - ' + x.l.nombre + ' - ' + hora().replace(':', '.') + ' audio ' + n + ' ' + aid.slice(-4) + '.' + ext };
+          var aid = uid(); var a = { id: aid, tipo: 'audio', mime: tipo.split(';')[0], subido: false, nombre: nombreAdj(hora().replace(':', '.') + ' audio ' + n + ' ' + aid.slice(-4) + '.' + ext) };
           putAdj(a.id, fr.result).then(function () { en.adjuntos.push(a); r.dirty = true; guardarRegsLocal(); pintarAudios(); });
         };
         fr.readAsDataURL(blob);
@@ -824,7 +1088,8 @@ if ('serviceWorker' in navigator) { navigator.serviceWorker.register('sw.js').ca
 abrirIDB().then(function () {
   pintar();
   if (navigator.storage && navigator.storage.persist) { try { navigator.storage.persist(); } catch (e) {} }
-  traerDatos().then(function () { pintar(); subir(); });
+  var inf = abrirInformes().then(refrescarInformes);
+  traerDatos().then(revisarPerdidos).then(function () { pintar(); subir(); inf.then(function () { sincronizarInformes(); }); });
 });
 })();
 </script>
