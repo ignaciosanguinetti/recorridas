@@ -70,6 +70,7 @@
 <body>
 <header><button id="atras" style="display:none">‹</button><h1 id="titulo">Recorridas</h1><button id="accion" style="display:none"></button></header>
 <div id="barra"><span class="punto" id="punto"></span><span id="estadoRed" class="crece" style="flex:1"></span><button class="btn peq" id="btnSubir">Subir ahora</button></div>
+<div id="alerta" class="aviso" style="display:none;margin:8px 12px 0"></div>
 <main id="app"></main>
 <div id="toast"></div>
 <input type="file" id="inCamara" accept="image/*" capture="environment" style="display:none">
@@ -80,18 +81,32 @@
 'use strict';
 
 /* ================= Almacenamiento local ================= */
+var falloLS = {}, memAdj = {}, LS_REGS_T = 'rec_regs_t';
 var LS_DATOS = 'rec_datos', LS_REGS = 'rec_regs', LS_FECHA = 'rec_fecha', LS_DIRTY = 'rec_datos_dirty';
 var datos = leer(LS_DATOS) || { rev: 0, empresas: [] };
 var regs = leer(LS_REGS) || {};           // clave: fecha|loteId
 var datosDirty = !!leer(LS_DIRTY);
+(function () { var t = null; try { t = localStorage.getItem(LS_REGS); JSON.parse(t); } catch (e) { try { localStorage.setItem('rec_regs_ilegible', t); } catch (e2) {} } })();
 function leer(k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }
-function escribir(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) { toast('Sin espacio para guardar. Subí lo cargado.'); } }
+function escribir(k, v) {
+  try { localStorage.setItem(k, JSON.stringify(v)); delete falloLS[k]; if (k === LS_REGS) localStorage.setItem(LS_REGS_T, Date.now()); } catch (e) { falloLS[k] = 1; }
+  if (k === LS_REGS) programarCopia();
+  pintarAlerta();
+}
+// Cartel fijo mientras haya algo que no entró en el teléfono: un aviso de dos segundos no se ve en el campo.
+function pintarAlerta() {
+  var d = document.getElementById('alerta'); if (!d) return;
+  var mal = Object.keys(falloLS).length || Object.keys(memAdj).length;
+  d.style.display = mal ? '' : 'none';
+  if (mal) d.textContent = 'El teléfono no pudo guardar lo último que cargaste. No cierres la app: buscá señal y tocá Subir ahora. Si está lleno, liberá espacio.';
+}
 function guardarDatosLocal() { datos.rev = Date.now(); datosDirty = true; escribir(LS_DATOS, datos); escribir(LS_DIRTY, true); actualizarBarra(); programarSubida(); }
 function guardarRegsLocal() { escribir(LS_REGS, regs); actualizarBarra(); programarSubida(); }
 
 var idb = null;
 function abrirBase(nombre, crear) {
   return new Promise(function (ok) {
+    setTimeout(function () { ok(null); }, 5000); // a veces el iPhone no contesta: no puede dejar la app en blanco
     try {
       var r = indexedDB.open(nombre, 1);
       r.onupgradeneeded = function () { crear(r.result); };
@@ -105,16 +120,16 @@ function abrirIDB() {
     idb = b; if (b) b.onclose = function () { if (idb === b) idb = null; };
   });
 }
-var memAdj = {};
 function putAdj(id, dataUrl) {
   return new Promise(function (ok) {
     var listo = false;
     // Si no entra en la base queda en memoria hasta que suba. Hay que avisar, porque se pierde al cerrar la app.
-    function aMemoria() { if (listo) return; listo = true; memAdj[id] = dataUrl; toast('No se pudo guardar en el teléfono. No cierres la app hasta que suba.'); ok(); }
+    function aMemoria() { if (listo) return; listo = true; memAdj[id] = dataUrl; pintarAlerta(); ok(); }
+    setTimeout(aMemoria, 20000);
     (idb ? Promise.resolve() : abrirIDB()).then(function () {
       if (!idb) return aMemoria();
       var tx = idb.transaction('adj', 'readwrite'); tx.objectStore('adj').put(dataUrl, id);
-      tx.oncomplete = function () { if (!listo) { listo = true; ok(); } }; tx.onerror = aMemoria; tx.onabort = aMemoria;
+      tx.oncomplete = function () { if (listo) { delete memAdj[id]; pintarAlerta(); return; } listo = true; ok(); }; tx.onerror = aMemoria; tx.onabort = aMemoria;
     }).catch(function () { idb = null; aMemoria(); });
   });
 }
@@ -124,6 +139,7 @@ function leerAdj(id) {
   function pedir() {
     return new Promise(function (ok, mal) {
       if (!idb) return mal(new Error('sin base'));
+      setTimeout(function () { mal(new Error('no contesta')); }, 15000);
       var r = idb.transaction('adj').objectStore('adj').get(id);
       r.onsuccess = function () { ok(r.result || null); }; r.onerror = function () { mal(r.error); };
     });
@@ -132,7 +148,120 @@ function leerAdj(id) {
     .catch(function () { var er = new Error('no se pudo leer del teléfono, sigue pendiente'); er.local = true; throw er; });
 }
 function getAdj(id) { return leerAdj(id).catch(function () { return null; }); }
-function delAdj(id) { delete memAdj[id]; if (idb) { try { idb.transaction('adj', 'readwrite').objectStore('adj').delete(id); } catch (e) {} } }
+function delAdj(id) { delete memAdj[id]; pintarAlerta(); if (idb) { try { idb.transaction('adj', 'readwrite').objectStore('adj').delete(id); } catch (e) {} } }
+
+/* ================= Segunda copia de las notas ================= */
+// Las notas van a localStorage con cada letra. Acá queda otra copia, por si esa falla o se daña.
+var bdSeg = null, copiaT = null, cargado = false;
+function conSeg(modo, fn) {
+  function una() {
+    return new Promise(function (ok, mal) {
+      if (!bdSeg) return mal(new Error('sin base'));
+      setTimeout(function () { mal(new Error('no contesta')); }, 15000);
+      var tx = bdSeg.transaction('t', modo), r = fn(tx.objectStore('t'));
+      tx.oncomplete = function () { ok(r && r.result); }; tx.onerror = tx.onabort = function () { mal(tx.error || new Error('base')); };
+    });
+  }
+  return una().catch(function () { return abrirBase('recorridas-seguro', function (b) { b.createObjectStore('t'); }).then(function (b) { bdSeg = b; return una(); }); });
+}
+function programarCopia() { if (!cargado || copiaT) return; copiaT = setTimeout(copiarRegs, 1500); }
+function copiarRegs() {
+  clearTimeout(copiaT); copiaT = null; if (!cargado) return;
+  var c = { t: Date.now(), json: JSON.stringify(regs) };
+  conSeg('readwrite', function (o) { return o.put(c, 'regs'); }).catch(function () {});
+}
+// Al abrir: si la copia es más nueva que lo guardado, es que lo otro falló.
+function recuperarRegs() {
+  return conSeg('readonly', function (o) { return o.get('regs'); }).then(function (c) {
+    if (!c || !c.json) return;
+    var falta = !leer(LS_REGS), t = +leer(LS_REGS_T) || 0;
+    if (falta || c.t > t) { regs = JSON.parse(c.json); escribir(LS_REGS, regs); }
+  }).catch(function () {}).then(function () { cargado = true; });
+}
+
+/* ================= Papelera ================= */
+var LS_PAP = 'rec_papelera', DIAS_PAP = 30, papelera = leer(LS_PAP) || [];
+function guardarPapelera() { escribir(LS_PAP, papelera); }
+function tirar(x) { x.id = uid(); x.t = Date.now(); papelera.unshift(x); guardarPapelera(); }
+function cabeza(r) { var c = {}; Object.keys(r).forEach(function (k) { if (k !== 'entradas') c[k] = r[k]; }); return JSON.parse(JSON.stringify(c)); }
+function claveReg(r) { return r.fecha + '|' + r.loteId; }
+function regDeCabeza(c) { var k = claveReg(c); if (!regs[k]) { regs[k] = JSON.parse(JSON.stringify(c)); regs[k].entradas = []; } regs[k].dirty = true; return regs[k]; }
+function entradaDe(r, id) {
+  var e = r.entradas.filter(function (y) { return y.id === id; })[0];
+  if (!e) { e = { id: id || uid(), hora: hora(), sector: '', texto: '', recos: [], adjuntos: [] }; r.entradas.push(e); }
+  return e;
+}
+function vaciarVieja() {
+  var lim = Date.now() - DIAS_PAP * 864e5, van = papelera.filter(function (x) { return x.t < lim; }); if (!van.length) return;
+  van.forEach(function (x) {
+    var es = x.reg ? x.reg.entradas : x.en ? [x.en] : [];
+    es.forEach(function (e) { (e.adjuntos || []).forEach(function (a) { delAdj(a.id); }); });
+    if (x.a) delAdj(x.a.id);
+  });
+  papelera = papelera.filter(function (x) { return x.t >= lim; }); guardarPapelera();
+}
+function recuperar(x) {
+  if (x.reg) {
+    var r = regDeCabeza(x.reg); x.reg.entradas.forEach(function (e) { if (e.texto || (e.adjuntos || []).length || (e.recos || []).length || !r.entradas.length) r.entradas.push(e); });
+    // La hoja del lote muestra una sola nota: si ya había otra de hoy, se juntan.
+    if (r.entradas.length > 1 && x.hoja) { var p = r.entradas[0]; r.entradas.slice(1).forEach(function (e) { p.texto = [p.texto, e.texto].filter(Boolean).join('\n'); p.recos = (p.recos || []).concat(e.recos || []); p.adjuntos = (p.adjuntos || []).concat(e.adjuntos || []); }); r.entradas = [p]; }
+  } else if (x.en) regDeCabeza(x.cab).entradas.push(x.en);
+  else if (x.a) entradaDe(regDeCabeza(x.cab), x.enid).adjuntos.push(x.a);
+  else {
+    var b = x.eid ? buscar(x.eid, x.cid, x.lid) : null, donde = !x.eid ? datos : x.lid ? b.l : x.cid ? b.c : b.e;
+    if (!donde) { toast('Primero recuperá el campo o la empresa donde estaba'); return; }
+    (donde[x.lista] = donde[x.lista] || []).push(x.obj); guardarDatosLocal();
+  }
+  papelera = papelera.filter(function (y) { return y !== x; });
+  guardarRegsLocal(); guardarPapelera(); toast('Recuperado'); pintar();
+}
+function vPapelera() {
+  cabecera('Papelera');
+  var h = '<div class="sub" style="margin-bottom:8px">Lo que borrás queda acá ' + DIAS_PAP + ' días. Lo que ya estaba en Drive no se borra de Drive.</div>';
+  if (!papelera.length) h += '<div class="vacio">No hay nada</div>';
+  papelera.forEach(function (x) { h += '<div class="card fila"><div class="crece">' + esc(x.que) + '<span class="sub">Borrado el ' + new Date(x.t).toLocaleDateString('es-AR') + '</span></div><button class="btn peq" data-rp="' + x.id + '">Recuperar</button></div>'; });
+  $('app').innerHTML = h;
+  Array.prototype.forEach.call(document.querySelectorAll('[data-rp]'), function (b) { b.onclick = function () { var x = papelera.filter(function (y) { return y.id === b.dataset.rp; })[0]; if (x) recuperar(x); }; });
+}
+
+/* ================= Grabación por partes ================= */
+// Mientras graba, cada 3 segundos queda guardado lo dicho. Si la app se cierra, al abrirla se arma el audio con esas partes.
+var LS_CAM = 'rec_camara', grab = null, rescatados = [];
+function partesDe(id) { return IDBKeyRange.bound(id + '|', id + '|~'); }
+function cerrarGrabacion(id) { return conSeg('readwrite', function (o) { o.delete('meta|' + id); return o.delete(partesDe(id)); }).catch(function () {}); }
+function aDataUrl(blob) { return new Promise(function (ok, mal) { var fr = new FileReader(); fr.onload = function () { ok(fr.result); }; fr.onerror = function () { mal(fr.error); }; fr.readAsDataURL(blob); }); }
+function rescatarAudios() {
+  return conSeg('readonly', function (o) { return o.getAll(partesDe('meta')); }).then(function (l) { return rescatarLista(l || []); }).catch(function () {});
+}
+function rescatarLista(lista) {
+  var cadena = Promise.resolve();
+  lista.forEach(function (x) {
+    var id = x.a.id; if (grab && grab.a.id === id) return;
+    cadena = cadena.then(function () { return conSeg('readonly', function (o) { return o.getAll(partesDe(id)); }); }).then(function (partes) {
+      var ya = false; cadaAdjunto(function (a) { if (a.id === id) ya = true; });
+      if (ya || !partes || !partes.length) return cerrarGrabacion(id);
+      return aDataUrl(new Blob(partes, { type: x.tipo })).then(function (du) { return putAdj(id, du); }).then(function () {
+        entradaDe(regDeCabeza(x.cab), x.enid).adjuntos.push(x.a); guardarRegsLocal(); if (!memAdj[id]) cerrarGrabacion(id);
+        rescatados.push(x.cab.campo + ' · ' + x.cab.lote);
+      });
+    }).catch(function () {}); // sigue guardado: se vuelve a intentar la próxima vez que se abra
+  });
+  return cadena;
+}
+
+/* ================= Nombres repetidos ================= */
+// En Drive la nota se llama "campo - lote". Si dos lotes distintos dan el mismo nombre, el segundo lleva (2) para no pisar al otro.
+function desambiguar() {
+  var usados = {};
+  Object.keys(regs).map(function (k) { return regs[k]; }).sort(function (a, b) { return (a.creado || 0) - (b.creado || 0); }).forEach(function (r) {
+    var k = r.fecha + '|' + claveEmp(r.empresa) + '|' + claveEmp(r.campo + ' - ' + r.lote), n = r.repe || 1;
+    usados[k] = usados[k] || {};
+    var otro = usados[k][n];
+    if (otro) { while (usados[k][n]) n++; r.repe = n; r.dirty = true; otro.dirty = true; }
+    usados[k][n] = r;
+  });
+}
+function loteIgual(c, nombre, salvo) { return c.lotes.filter(function (l) { return l !== salvo && claveEmp(l.nombre) === claveEmp(nombre); })[0]; }
 
 /* ================= Utilidades ================= */
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
@@ -207,6 +336,7 @@ function subirRegistroSiCambio(r) {
   if (!r.dirty) return Promise.resolve();
   var copia = JSON.parse(JSON.stringify(r)); delete copia.dirty;
   var antes = JSON.stringify(copia);
+  if (r.repe > 1) copia.lote = r.lote + ' (' + r.repe + ')';
   return llamar('subirRegistro', copia).then(function () {
     var ahora = JSON.parse(JSON.stringify(r)); delete ahora.dirty;
     if (JSON.stringify(ahora) === antes) { r.dirty = false; guardarRegsLocal(); }
@@ -215,7 +345,7 @@ function subirRegistroSiCambio(r) {
 function subir(manual) {
   if (subiendo) return;
   if (!navigator.onLine && !manual) return;
-  clearTimeout(reT);
+  clearTimeout(reT); desambiguar();
   progTotal = cuantosPendientesSubir();
   if (!progTotal) { actualizarBarra(); sincronizarInformes(); if (manual) toast('Todo subido a Drive'); return; }
   subiendo = true; pantallaPrendida(true); actualizarBarra();
@@ -240,7 +370,7 @@ function subir(manual) {
           if (!du) { a.perdido = true; guardarRegsLocal(); if (pila[pila.length - 1].v === 'inicio') pintar(); return; }
           var b64 = du.slice(du.indexOf(',') + 1);
           return llamar('subirArchivo', { empresa: r.empresa, fecha: r.fecha, nombre: a.nombre, mime: a.mime, descripcion: a.estrella ? 'va al informe' : '' }, b64)
-            .then(function () { a.subido = true; guardarRegsLocal(); });
+            .then(function () { a.subido = true; if (memAdj[a.id]) { delete memAdj[a.id]; a.borrado = true; } guardarRegsLocal(); });
         }).then(null, seguir);
       });
     });
@@ -265,15 +395,24 @@ window.addEventListener('offline', actualizarBarra);
 setInterval(function () { if (cuantosPendientesSubir()) subir(); }, 60000);
 $('btnSubir').onclick = function () { subir(true); };
 
+// Si ya estás cargando algo, lo que llega de Drive espera a que vuelvas al inicio: cambiar los lotes en el medio hacía perder lo último marcado.
+var datosNuevos = null;
+function aplicarDatos() {
+  var n = datosNuevos; datosNuevos = null;
+  if (!n || datosDirty || datos.rev !== n.rev0) return;
+  datos = n.srv; escribir(LS_DATOS, datos);
+}
 function traerDatos() {
   if (!GAS) return Promise.resolve();
+  var rev0 = datos.rev;
   return llamar('getDatos').then(function (txt) {
     if (!txt) return;
-    var srv = JSON.parse(txt);
-    if (datosDirty) return; // hay cambios del teléfono sin subir, mandan esos
-    if (!datosDirty || (srv.rev || 0) > (datos.rev || 0)) { datos = srv; escribir(LS_DATOS, datos); }
+    var srv = JSON.parse(txt); if (!srv || !Array.isArray(srv.empresas)) return;
+    datosNuevos = { srv: srv, rev0: rev0 }; // hay cambios del teléfono sin subir: mandan esos (ver aplicarDatos)
+    if (enInicio()) aplicarDatos();
   }).catch(function () {});
 }
+function enInicio() { return !pila.length || pila[pila.length - 1].v === 'inicio'; }
 
 /* ================= Adjuntos que no se encontraron ================= */
 function cadaAdjunto(fn) {
@@ -525,7 +664,6 @@ function reflejarPendientes(p) {
 
 /* ================= Navegación ================= */
 var pila = [];
-var grabador = null, oyente = null;
 var VOZ = window.SpeechRecognition || window.webkitSpeechRecognition || null, LS_TRANS = 'rec_transcribir';
 function ir(vista, params) { pila.push({ v: vista, p: params || {} }); pintar(); window.scrollTo(0, 0); }
 function volver() { var t = pila[pila.length - 1]; if (t && t.salir) { try { t.salir(); } catch (e) {} } pila.pop(); if (!pila.length) pila.push({ v: 'inicio', p: {} }); pintar(); }
@@ -539,15 +677,21 @@ function cabecera(titulo, accionTxt, accionFn) {
 function pintar() {
   var top = pila[pila.length - 1];
   top.salir = null;
-  ({ inicio: vInicio, empresa: vEmpresa, campo: vCampo, recorrida: vRecorrida, sumar: vSumarLote, hoja: vNota, lote: vLote, nota: vNota, informe: vInforme })[top.v](top.p, top);
+  ({ inicio: vInicio, empresa: vEmpresa, campo: vCampo, recorrida: vRecorrida, sumar: vSumarLote, hoja: vNota, lote: vLote, nota: vNota, informe: vInforme, papelera: vPapelera })[top.v](top.p, top);
+  // La grabación sigue mientras se está en la misma nota, aunque se redibuje. Al salir se corta y se guarda.
+  top = pila[pila.length - 1];
+  if (grab && !((top.v === 'hoja' || top.v === 'nota') && top.p.enid === grab.en.id)) cortarGrabacion();
   actualizarBarra();
 }
 
 /* ================= Vista: inicio ================= */
 function vInicio() {
-  fecha = hoyISO();
+  fecha = hoyISO(); aplicarDatos();
   cabecera('Recorridas');
   var h = '';
+  if (rescatados.length) h += '<div class="aviso">La app se cerró mientras grababas. Recuperé el audio hasta ese momento:<br>' + rescatados.map(esc).join('<br>') + '<br><button class="btn peq" id="okResc" style="margin-top:6px">Entendido</button></div>';
+  var cam = leer(LS_CAM);
+  if (cam) h += '<div class="aviso">La app se cerró mientras sacabas una foto en ' + esc(cam) + '. Fijate si quedó y, si no está, volvé a sacarla.<br><button class="btn peq" id="okCam" style="margin-top:6px">Entendido</button></div>';
   if (!GAS) h += '<div class="aviso">Esta app todavía no está conectada con tu Drive. Lo que cargues queda guardado en el teléfono. <button class="btn peq" id="conectar">Conectar</button></div>';
   var perd = []; cadaAdjunto(function (a, r) { if (a.perdido && !a.avisado) perd.push({ a: a, r: r }); });
   if (perd.length) h += '<div class="aviso">No encontré en el teléfono estas fotos o audios, y no se subieron:<br>' + perd.slice(0, 8).map(function (x) { return esc(fechaTxt(x.r.fecha) + ' · ' + x.r.campo + ' · ' + x.r.lote + ' (' + x.a.tipo + ')'); }).join('<br>') + (perd.length > 8 ? '<br>y ' + (perd.length - 8) + ' más' : '') + '<br><button class="btn peq" id="okPerd" style="margin-top:6px">Entendido</button></div>';
@@ -560,7 +704,11 @@ function vInicio() {
   h += '<button class="btn grande" id="nuevaE">+ Agregar empresa</button>';
   var lib = paraLiberar().length;
   if (lib && GAS) h += '<button class="btn grande" id="liberar">Liberar espacio<small class="sub">' + lib + ' fotos y audios ya subidos, de más de ' + DIAS_GUARDADO + ' días</small></button>';
+  if (papelera.length) h += '<button class="btn grande" id="irPap">Papelera (' + papelera.length + ')</button>';
   $('app').innerHTML = h;
+  if ($('irPap')) $('irPap').onclick = function () { ir('papelera'); };
+  if ($('okResc')) $('okResc').onclick = function () { rescatados = []; pintar(); };
+  if ($('okCam')) $('okCam').onclick = function () { localStorage.removeItem(LS_CAM); pintar(); };
   if ($('okPerd')) $('okPerd').onclick = function () { perd.forEach(function (x) { x.a.avisado = true; }); escribir(LS_REGS, regs); pintar(); };
   if ($('liberar')) $('liberar').onclick = liberarEspacio;
   Array.prototype.forEach.call(document.querySelectorAll('[data-e]'), function (b) { b.onclick = function () { verTodosInf = false; ir('empresa', { eid: b.dataset.e }); }; });
@@ -581,7 +729,7 @@ function vEmpresa(p) {
   cabecera(e.nombre, 'Editar', function () {
     var acc = prompt('Escribí un nombre nuevo para la empresa, o BORRAR para eliminarla', e.nombre);
     if (!acc) return;
-    if (acc.trim().toUpperCase() === 'BORRAR') { if (confirm('¿Borrar ' + e.nombre + ' con todos sus lotes?')) { datos.empresas = datos.empresas.filter(function (y) { return y !== e; }); guardarDatosLocal(); volver(); } return; }
+    if (acc.trim().toUpperCase() === 'BORRAR') { if (confirm('¿Borrar ' + e.nombre + ' con todos sus lotes?')) { tirar({ que: 'Empresa ' + e.nombre, lista: 'empresas', obj: e }); datos.empresas = datos.empresas.filter(function (y) { return y !== e; }); guardarDatosLocal(); volver(); } return; }
     e.nombre = acc.trim(); guardarDatosLocal(); pintar();
   });
   fecha = hoyISO();
@@ -614,7 +762,7 @@ function vEmpresa(p) {
     b.onclick = function () {
       var c = buscar(e.id, b.dataset.ec).c;
       var acc = prompt('Escribí un nombre nuevo para el campo, o BORRAR para eliminarlo', c.nombre); if (!acc) return;
-      if (acc.trim().toUpperCase() === 'BORRAR') { if (confirm('¿Borrar el campo ' + c.nombre + ' y sus lotes?')) { e.campos = e.campos.filter(function (y) { return y !== c; }); guardarDatosLocal(); pintar(); } return; }
+      if (acc.trim().toUpperCase() === 'BORRAR') { if (confirm('¿Borrar el campo ' + c.nombre + ' y sus lotes?')) { tirar({ que: 'Campo ' + c.nombre + ' (' + e.nombre + ')', eid: e.id, lista: 'campos', obj: c }); e.campos = e.campos.filter(function (y) { return y !== c; }); guardarDatosLocal(); pintar(); } return; }
       c.nombre = acc.trim(); guardarDatosLocal(); pintar();
     };
   });
@@ -650,6 +798,7 @@ function vCampo(p) {
   Array.prototype.forEach.call(document.querySelectorAll('[data-l]'), function (b) { b.onclick = function () { ir('lote', { eid: e.id, cid: c.id, lid: b.dataset.l }); }; });
   $('nuevoL').onclick = function () {
     var n = prompt('Nombre del lote'); if (!n || !n.trim()) return;
+    if (loteIgual(c, n)) return alert('Ya hay un lote con ese nombre en este campo.');
     var l = { id: uid(), nombre: n.trim(), sectores: [], pendientes: [] };
     c.lotes.push(l); guardarDatosLocal(); ir('lote', { eid: e.id, cid: c.id, lid: l.id });
   };
@@ -664,7 +813,9 @@ function vRecorrida(p) {
   var lista = lotesDeRecorrida(p);
   if (!lista.length) h += '<div class="vacio">Todavía no agregaste lotes. Tocá Agregar lote cuando llegues al primero.</div>';
   lista.forEach(function (r) {
-    var l = buscar(p.eid, p.cid, r.loteId).l; if (!l) return;
+    var l = buscar(p.eid, p.cid, r.loteId).l;
+    // El lote se borró de la lista, pero lo cargado sigue estando.
+    if (!l) { h += '<div class="card">' + esc(r.lote) + '<span class="sub">Este lote ya no está en la lista del campo. Lo que cargaste sigue guardado y se sube igual.</span></div>'; return; }
     var en = (r.entradas || [])[0] || {};
     var ad = [].concat.apply([], (r.entradas || []).map(function (y) { return y.adjuntos || []; }));
     var nf = ad.filter(function (a) { return a.tipo === 'foto'; }).length, na = ad.filter(function (a) { return a.tipo === 'audio'; }).length;
@@ -708,6 +859,8 @@ function vSumarLote(p) {
   Array.prototype.forEach.call(document.querySelectorAll('[data-s]'), function (b) { b.onclick = function () { sumar(buscar(p.eid, p.cid, b.dataset.s).l); }; });
   $('loteNuevo').onclick = function () {
     var n = prompt('Nombre del lote'); if (!n || !n.trim()) return;
+    var ig = loteIgual(x.c, n);
+    if (ig) return ya[ig.id] ? alert('Ese lote ya está en esta recorrida.') : sumar(ig);
     var l = { id: uid(), nombre: n.trim(), sectores: [], pendientes: [] };
     x.c.lotes.push(l); guardarDatosLocal(); sumar(l);
   };
@@ -720,7 +873,8 @@ function vLote(p) {
   var l = x.l; l.sectores = l.sectores || []; l.pendientes = l.pendientes || [];
   cabecera(l.nombre, 'Editar', function () {
     var acc = prompt('Escribí un nombre nuevo para el lote, o BORRAR para eliminarlo', l.nombre); if (!acc) return;
-    if (acc.trim().toUpperCase() === 'BORRAR') { if (confirm('¿Borrar el lote ' + l.nombre + '?')) { x.c.lotes = x.c.lotes.filter(function (y) { return y !== l; }); guardarDatosLocal(); volver(); } return; }
+    if (acc.trim().toUpperCase() === 'BORRAR') { if (confirm('¿Borrar el lote ' + l.nombre + '?')) { tirar({ que: 'Lote ' + l.nombre + ' (' + x.c.nombre + ')', eid: p.eid, cid: p.cid, lista: 'lotes', obj: l }); x.c.lotes = x.c.lotes.filter(function (y) { return y !== l; }); guardarDatosLocal(); volver(); } return; }
+    if (loteIgual(x.c, acc, l)) return alert('Ya hay un lote con ese nombre en este campo.');
     l.nombre = acc.trim(); guardarDatosLocal(); pintar();
   });
   var r = regs[fecha + '|' + l.id];
@@ -781,7 +935,7 @@ function vLote(p) {
   Array.prototype.forEach.call(document.querySelectorAll('[data-pe]'), function (b) {
     b.onclick = function () {
       var q = pend(b.dataset.pe); var t = prompt('Editá el pendiente, o escribí BORRAR para sacarlo', q.texto); if (t === null || !t.trim()) return;
-      if (t.trim().toUpperCase() === 'BORRAR') l.pendientes = l.pendientes.filter(function (y) { return y !== q; }); else q.texto = t.trim();
+      if (t.trim().toUpperCase() === 'BORRAR') { tirar({ que: 'Pendiente de ' + l.nombre + ': ' + q.texto, eid: p.eid, cid: p.cid, lid: p.lid, lista: 'pendientes', obj: q }); l.pendientes = l.pendientes.filter(function (y) { return y !== q; }); } else q.texto = t.trim();
       guardarDatosLocal(); reflejarPendientes(x); guardarRegsLocal(); pintar();
     };
   });
@@ -800,7 +954,7 @@ function vLote(p) {
   $('nuevoS').onclick = function () { editarSector(null); };
   Array.prototype.forEach.call(document.querySelectorAll('[data-se]'), function (b) { b.onclick = function () { editarSector(l.sectores.filter(function (s) { return s.id === b.dataset.se; })[0]); }; });
   Array.prototype.forEach.call(document.querySelectorAll('[data-sb]'), function (b) {
-    b.onclick = function () { if (!confirm('¿Borrar este cultivo del lote?')) return; l.sectores = l.sectores.filter(function (s) { return s.id !== b.dataset.sb; }); guardarDatosLocal(); pintar(); };
+    b.onclick = function () { if (!confirm('¿Borrar este cultivo del lote?')) return; var sb = l.sectores.filter(function (s) { return s.id === b.dataset.sb; })[0]; tirar({ que: 'Cultivo de ' + l.nombre + ': ' + sectorTxt(sb), eid: p.eid, cid: p.cid, lid: p.lid, lista: 'sectores', obj: sb }); l.sectores = l.sectores.filter(function (s) { return s.id !== b.dataset.sb; }); guardarDatosLocal(); pintar(); };
   });
   $('editU').onclick = function () { var t = prompt('Lo último que se vio en el lote', l.ultimo || ''); if (t === null) return; l.ultimo = t.trim(); guardarDatosLocal(); pintar(); };
 }
@@ -820,8 +974,8 @@ function vNota(p, entrada) {
   var l = x.l; l.pendientes = l.pendientes || []; l.sectores = l.sectores || [];
   var sacado = false;
   if (p.hoja) {
-    cabecera(l.nombre, 'Listo', function () { if (rec && rec.state === 'recording') rec.stop(); guardarNota(); pasarRecosAPendientes(); sacado = true; volver(); });
-    if (entrada) entrada.salir = function () { if (rec && rec.state === 'recording') rec.stop(); if (sacado) return; guardarNota(); pasarRecosAPendientes(); };
+    cabecera(l.nombre, 'Listo', function () { cortarGrabacion(); guardarNota(); pasarRecosAPendientes(); sacado = true; volver(); });
+    if (entrada) entrada.salir = function () { cortarGrabacion(); if (sacado) return; guardarNota(); pasarRecosAPendientes(); };
   } else {
     cabecera(l.nombre, 'Listo', function () { guardarNota(); volver(); });
   }
@@ -851,7 +1005,7 @@ function vNota(p, entrada) {
   }
   h +=
     '<h2>Fotos</h2><div class="fila"><button class="btn crece" id="fCam">📷 Sacar foto</button><button class="btn crece" id="fGal">Elegir de la galería</button></div>' +
-    '<div class="fotos" id="fotos"></div><div class="sub" style="margin-top:6px">La ★ marca las fotos que van al informe.</div>' +
+    '<div class="sub" style="margin-top:6px">Lo más seguro: sacala con la cámara del iPhone y elegila de la galería. Así te queda otra copia.</div><div class="fotos" id="fotos"></div><div class="sub" style="margin-top:6px">La ★ marca las fotos que van al informe.</div>' +
     '<h2>Audio</h2><button class="btn" id="aRec">🎙 Grabar audio</button>' + (VOZ ? '<label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" id="aTrans" style="width:auto"' + (leer(LS_TRANS) === false ? '' : ' checked') + '> Pasar a texto mientras grabo</label><div class="sub" id="aVivo"></div>' : '') + '<div id="audios"></div>' +
     '<h2>Recomendaciones</h2><div id="recos"></div><button class="btn" id="rNueva">+ Agregar recomendación</button>' +
     '<button class="btn prim grande" id="nGuardar" style="margin-top:18px">' + (p.hoja ? 'Listo' : 'Guardar nota') + '</button>' +
@@ -869,9 +1023,10 @@ function vNota(p, entrada) {
   $('nGuardar').onclick = function () { guardarNota(); pasarRecosAPendientes(); sacado = true; toast('Guardado en el teléfono'); volver(); };
   if (p.hoja) {
     $('nBorrar').onclick = function () {
-      if (!confirm('¿Sacar ' + l.nombre + ' de esta recorrida? Lo que cargaste hoy en este lote se borra del teléfono.')) return;
-      r.entradas.forEach(function (y) { (y.adjuntos || []).forEach(function (a) { delAdj(a.id); }); });
-      delete regs[fecha + '|' + l.id]; sacado = true; guardarRegsLocal(); volver();
+      if (!confirm('¿Sacar ' + l.nombre + ' de esta recorrida? Lo que cargaste en este lote va a la papelera por ' + DIAS_PAP + ' días.')) return;
+      cortarGrabacion(); guardarNota();
+      tirar({ que: l.nombre + ', recorrida del ' + fechaTxt(r.fecha), reg: r, hoja: true });
+      delete regs[claveReg(r)]; sacado = true; guardarRegsLocal(); volver();
     };
     $('nEditarL').onclick = function () { guardarNota(); ir('lote', { eid: p.eid, cid: p.cid, lid: p.lid }); };
     var pend = function (id) { return l.pendientes.filter(function (q) { return q.id === id; })[0]; };
@@ -890,15 +1045,16 @@ function vNota(p, entrada) {
       b.onclick = function () {
         guardarNota();
         var q = pend(b.dataset.pe); var t = prompt('Editá el pendiente, o escribí BORRAR para sacarlo', q.texto); if (t === null || !t.trim()) return;
-        if (t.trim().toUpperCase() === 'BORRAR') l.pendientes = l.pendientes.filter(function (y) { return y !== q; }); else q.texto = t.trim();
+        if (t.trim().toUpperCase() === 'BORRAR') { tirar({ que: 'Pendiente de ' + l.nombre + ': ' + q.texto, eid: p.eid, cid: p.cid, lid: p.lid, lista: 'pendientes', obj: q }); l.pendientes = l.pendientes.filter(function (y) { return y !== q; }); } else q.texto = t.trim();
         guardarDatosLocal(); reflejarPendientes(x); guardarRegsLocal(); pintar();
       };
     });
     $('nuevoP').onclick = function () { guardarNota(); var t = prompt('Pendiente para la próxima visita'); if (!t || !t.trim()) return; l.pendientes.push({ id: uid(), texto: t.trim(), origen: fecha, estado: '' }); guardarDatosLocal(); pintar(); };
   } else {
     $('nBorrar').onclick = function () {
-      if (!confirm('¿Borrar esta nota con sus fotos y audios?')) return;
-      en.adjuntos.forEach(function (a) { delAdj(a.id); });
+      if (!confirm('¿Borrar esta nota con sus fotos y audios? Queda en la papelera por ' + DIAS_PAP + ' días.')) return;
+      cortarGrabacion(); guardarNota();
+      tirar({ que: 'Nota de ' + l.nombre + ' del ' + fechaTxt(r.fecha), cab: cabeza(r), en: en });
       r.entradas = r.entradas.filter(function (y) { return y !== en; }); r.dirty = true; sacado = true; guardarRegsLocal(); volver();
     };
   }
@@ -917,7 +1073,7 @@ function vNota(p, entrada) {
     Array.prototype.forEach.call(document.querySelectorAll('.reco'), function (d) {
       d.querySelector('.rTipo').onchange = function () { d.querySelector('.rOtro').style.display = this.value === 'Otro' ? '' : 'none'; leerRecos(); };
       d.querySelector('.rBorrar').onclick = function () { leerRecos(); en.recos.splice(+d.dataset.ri, 1); r.dirty = true; guardarRegsLocal(); pintarRecos(); };
-      Array.prototype.forEach.call(d.querySelectorAll('input'), function (inp) { inp.onchange = leerRecos; });
+      Array.prototype.forEach.call(d.querySelectorAll('input'), function (inp) { inp.oninput = leerRecos; });
     });
   }
   function leerRecos() {
@@ -939,7 +1095,7 @@ function vNota(p, entrada) {
     });
     guardarDatosLocal(); guardarRegsLocal();
   }
-  $('rNueva').onclick = function () { leerRecos(); en.recos.push({ tipo: 'Herbicida', producto: '', dosis: '', obs: '' }); pintarRecos(); };
+  $('rNueva').onclick = function () { leerRecos(); en.recos.push({ tipo: 'Herbicida', producto: '', dosis: '', obs: '' }); r.dirty = true; guardarRegsLocal(); pintarRecos(); };
   pintarRecos();
 
   // Fotos
@@ -951,7 +1107,7 @@ function vNota(p, entrada) {
       if (a.borrado) d.querySelector('img').outerHTML = '<div class="enDrive">Está en Drive</div>';
       else getAdj(a.id).then(function (du) { if (du) d.querySelector('img').src = du; });
       d.querySelector('.estrella').onclick = function () { a.estrella = !a.estrella; r.dirty = true; guardarRegsLocal(); pintarFotos(); };
-      d.querySelector('.x').onclick = function () { if (!confirm('¿Sacar esta foto?')) return; delAdj(a.id); en.adjuntos = en.adjuntos.filter(function (y) { return y !== a; }); r.dirty = true; guardarRegsLocal(); pintarFotos(); };
+      d.querySelector('.x').onclick = function () { if (!confirm('¿Sacar esta foto? Queda en la papelera por ' + DIAS_PAP + ' días.')) return; tirar({ que: 'Foto de ' + l.nombre + ' del ' + fechaTxt(r.fecha) + ', ' + a.hora, cab: cabeza(r), enid: en.id, a: a }); en.adjuntos = en.adjuntos.filter(function (y) { return y !== a; }); r.dirty = true; guardarRegsLocal(); pintarFotos(); };
       cont.appendChild(d);
     });
   }
@@ -966,103 +1122,118 @@ function vNota(p, entrada) {
         var a = { id: uid(), tipo: 'foto', mime: 'image/jpeg', n: n, hora: hora().replace(':', '.'), estrella: false, subido: false };
         a.nombre = nombreFoto(a);
         return putAdj(a.id, du).then(function () { en.adjuntos.push(a); r.dirty = true; guardarRegsLocal(); pintarFotos(); });
-      }).catch(function () { toast('No se pudo leer una foto'); });
+      }).catch(function () { alert('Una foto no se pudo agregar. Volvé a sacarla o elegila de la galería.'); });
     });
+    return cadena;
   }
-  $('fCam').onclick = function () { $('inCamara').value = ''; $('inCamara').click(); };
+  function finCamara() { localStorage.removeItem(LS_CAM); }
+  $('fCam').onclick = function () { escribir(LS_CAM, x.c.nombre + ' · ' + l.nombre); $('inCamara').value = ''; $('inCamara').click(); };
   $('fGal').onclick = function () { $('inGaleria').value = ''; $('inGaleria').click(); };
-  $('inCamara').onchange = function () { agregarFotos(this.files); };
+  $('inCamara').onchange = function () { agregarFotos(this.files).then(finCamara); };
+  $('inCamara').oncancel = finCamara;
   $('inGaleria').onchange = function () { agregarFotos(this.files); };
   pintarFotos();
 
   // Audio
   function pintarAudios() {
-    var cont = $('audios'); if (!cont) return; cont.innerHTML = '';
+    var cont = $('audios'); if (!cont) return; cont.innerHTML = ''; botonGrabar();
     en.adjuntos.filter(function (a) { return a.tipo === 'audio'; }).forEach(function (a) {
       var d = document.createElement('div'); d.className = 'audio';
       d.innerHTML = '<audio controls preload="none"></audio><button class="btn peq rojo">✕</button>';
       if (a.borrado) d.querySelector('audio').outerHTML = '<div class="crece gris">Audio guardado en Drive</div>';
       else getAdj(a.id).then(function (du) { if (du) d.querySelector('audio').src = du; });
-      d.querySelector('button').onclick = function () { if (!confirm('¿Borrar este audio?')) return; delAdj(a.id); en.adjuntos = en.adjuntos.filter(function (y) { return y !== a; }); r.dirty = true; guardarRegsLocal(); pintarAudios(); };
+      d.querySelector('button').onclick = function () { if (!confirm('¿Borrar este audio? Queda en la papelera por ' + DIAS_PAP + ' días.')) return; tirar({ que: 'Audio de ' + l.nombre + ' del ' + fechaTxt(r.fecha), cab: cabeza(r), enid: en.id, a: a }); en.adjuntos = en.adjuntos.filter(function (y) { return y !== a; }); r.dirty = true; guardarRegsLocal(); pintarAudios(); };
       cont.appendChild(d);
     });
   }
-  var rec = null, trozos = [], stream = null, dicho = '', provisorio = '', sigueOyendo = false;
+  function botonGrabar() { var b = $('aRec'), si = !!(grab && grab.en === en); if (!b) return; b.classList.toggle('grabando', si); b.textContent = si ? '■ Parar' : '🎙 Grabar audio'; }
+  pintarAudiosDe = { en: en, fn: pintarAudios };
   if ($('aTrans')) $('aTrans').onchange = function () { escribir(LS_TRANS, this.checked); };
-  // Pasa a texto lo que se dice mientras graba (reconocimiento de voz del iPhone). El audio se guarda igual.
-  function empezarTexto() {
-    dicho = ''; provisorio = ''; sigueOyendo = false;
-    if (!VOZ || !$('aTrans') || !$('aTrans').checked) return;
-    sigueOyendo = true;
-    var vivo = $('aVivo');
-    function arrancar() {
-      var o; try { o = new VOZ(); } catch (e) { return; }
-      o.lang = 'es-AR'; o.continuous = true; o.interimResults = true;
-      var base = dicho;
-      o.onresult = function (ev) {
-        var fin = '', prov = '';
-        for (var i = 0; i < ev.results.length; i++) { if (ev.results[i].isFinal) fin += ev.results[i][0].transcript; else prov += ev.results[i][0].transcript; }
-        dicho = (base + ' ' + fin).replace(/\s+/g, ' ').trim(); provisorio = prov.trim();
-        if (vivo) vivo.textContent = (dicho + ' ' + provisorio).trim();
-      };
-      o.onerror = function (ev) {
-        var er = ev && ev.error;
-        if (er === 'not-allowed' || er === 'service-not-allowed') { sigueOyendo = false; if (vivo) vivo.textContent = 'El iPhone no deja pasar a texto acá. El audio se graba igual.'; }
-        else if (er === 'network') { sigueOyendo = false; if (vivo) vivo.textContent = 'Sin señal no se pudo pasar a texto. El audio se graba igual.'; }
-      };
-      o.onend = function () { if (oyente === o) oyente = null; if (sigueOyendo && rec && rec.state === 'recording') arrancar(); };
-      try { o.start(); oyente = o; } catch (e) {}
-    }
-    arrancar();
-  }
-  function pararTexto() {
-    if (!sigueOyendo && !oyente && !dicho) return;
-    sigueOyendo = false;
-    if (oyente) { try { oyente.stop(); } catch (e) {} }
-    var taNota = $('nTexto');
-    // Espera un momento a que llegue lo último que se dijo y lo suma a la nota.
-    setTimeout(function () {
-      var t = (dicho + ' ' + provisorio).replace(/\s+/g, ' ').trim(); dicho = ''; provisorio = '';
-      var vivo = $('aVivo'); if (vivo) vivo.textContent = '';
-      if (!t) return;
-      var ta = taNota && document.body.contains(taNota) ? taNota : null;
-      if (ta) en.texto = ta.value;
-      en.texto = (en.texto || '').replace(/\s+$/, '');
-      en.texto = (en.texto ? en.texto + '\n' : '') + t;
-      if (ta) ta.value = en.texto;
-      r.dirty = true; guardarRegsLocal();
-      toast('Lo dicho quedó escrito en la nota');
-    }, 1200);
-  }
   $('aRec').onclick = function () {
-    var b = this;
-    if (rec && rec.state === 'recording') { rec.stop(); return; }
+    if (grab) { cortarGrabacion(); return; }
     if (!navigator.mediaDevices || !window.MediaRecorder) { toast('Grabar audio no anda acá. Dictá con el micrófono del teclado.'); return; }
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
-      stream = s; trozos = [];
-      var mime = MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '';
-      rec = mime ? new MediaRecorder(s, { mimeType: mime }) : new MediaRecorder(s);
-      rec.ondataavailable = function (ev) { if (ev.data && ev.data.size) trozos.push(ev.data); };
-      rec.onstop = function () {
-        pararTexto();
-        stream.getTracks().forEach(function (t) { t.stop(); });
-        b.classList.remove('grabando'); b.textContent = '🎙 Grabar audio';
-        var tipo = rec.mimeType || 'audio/mp4';
-        var blob = new Blob(trozos, { type: tipo });
-        var ext = tipo.indexOf('webm') >= 0 ? 'webm' : 'm4a';
-        var fr = new FileReader();
-        fr.onload = function () {
-          var n = en.adjuntos.filter(function (a) { return a.tipo === 'audio'; }).length + 1;
-          var aid = uid(); var a = { id: aid, tipo: 'audio', mime: tipo.split(';')[0], subido: false, nombre: nombreAdj(hora().replace(':', '.') + ' audio ' + n + ' ' + aid.slice(-4) + '.' + ext) };
-          putAdj(a.id, fr.result).then(function () { en.adjuntos.push(a); r.dirty = true; guardarRegsLocal(); pintarAudios(); });
-        };
-        fr.readAsDataURL(blob);
-      };
-      rec.start(); grabador = rec; b.classList.add('grabando'); b.textContent = '■ Parar';
-      empezarTexto();
-    }).catch(function () { toast('Falta permiso para el micrófono. Permitilo en Ajustes, Apps, Safari, Micrófono.'); });
+    var n = en.adjuntos.filter(function (a) { return a.tipo === 'audio'; }).length + 1, aid = uid(), fin = hora().replace(':', '.') + ' audio ' + n + ' ' + aid.slice(-4) + '.';
+    grabar(r, en, { id: aid, tipo: 'audio', mime: '', subido: false }, function (ext) { return nombreAdj(fin + ext); }, !!($('aTrans') && $('aTrans').checked));
   };
   pintarAudios();
+}
+
+/* ================= Grabar ================= */
+var pintarAudiosDe = null, pidiendoMic = false;
+function repintarAudios(en) { if (pintarAudiosDe && pintarAudiosDe.en === en) pintarAudiosDe.fn(); }
+function cortarGrabacion() { if (grab) { var g = grab; pararTexto(g); try { if (g.rec.state !== 'inactive') g.rec.stop(); } catch (e) {} } }
+function grabar(r, en, a, nombrar, conTexto) {
+  if (pidiendoMic) return; pidiendoMic = true;
+  navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
+    pidiendoMic = false;
+    var top = pila[pila.length - 1];
+    if (document.hidden || top.p.enid !== en.id) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
+    var mime = MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '';
+    var rec = mime ? new MediaRecorder(s, { mimeType: mime }) : new MediaRecorder(s);
+    var tipo = rec.mimeType || 'audio/mp4', trozos = [], cola;
+    a.mime = tipo.split(';')[0]; a.nombre = nombrar(tipo.indexOf('webm') >= 0 ? 'webm' : 'm4a');
+    var g = { rec: rec, en: en, a: a, r: r, dicho: '', provisorio: '', oye: false }; grab = g;
+    var meta = JSON.parse(JSON.stringify({ cab: cabeza(r), enid: en.id, a: a, tipo: tipo }));
+    cola = conSeg('readwrite', function (o) { return o.put(meta, 'meta|' + a.id); }).catch(function () {});
+    rec.ondataavailable = function (ev) {
+      if (!ev.data || !ev.data.size) return;
+      var clave = a.id + '|' + ('00000' + trozos.length).slice(-6); trozos.push(ev.data);
+      cola = cola.then(function () { return new Response(ev.data).arrayBuffer(); }).then(function (buf) { return conSeg('readwrite', function (o) { return o.put(buf, clave); }); }).catch(function () {});
+    };
+    rec.onstop = function () {
+      if (grab === g) grab = null;
+      pararTexto(g); s.getTracks().forEach(function (t) { t.stop(); }); repintarAudios(en);
+      if (!trozos.length) { cerrarGrabacion(a.id); alert('No se grabó nada. Probá de nuevo.'); return; }
+      aDataUrl(new Blob(trozos, { type: tipo })).then(function (du) { return putAdj(a.id, du); }).then(function () {
+        en.adjuntos.push(a); r.dirty = true; guardarRegsLocal(); guardarPapelera(); repintarAudios(en);
+        // Las partes se borran recién cuando el audio entero quedó guardado.
+        return cola.then(function () { if (!memAdj[a.id]) cerrarGrabacion(a.id); });
+      }).catch(function () { alert('El audio no se pudo cerrar bien. Cerrá y abrí la app: se recupera solo.'); });
+    };
+    rec.start(3000); repintarAudios(en);
+    if (conTexto) empezarTexto(g);
+  }).catch(function () { pidiendoMic = false; toast('Falta permiso para el micrófono. Permitilo en Ajustes, Apps, Safari, Micrófono.'); });
+}
+// Pasa a texto lo que se dice mientras graba (reconocimiento de voz del iPhone). El audio se guarda igual.
+function vivo(t) { if ($('aVivo')) $('aVivo').textContent = t; }
+function empezarTexto(g) {
+  if (!VOZ) return;
+  g.oye = true;
+  (function arrancar() {
+    var o; try { o = new VOZ(); } catch (e) { return; }
+    o.lang = 'es-AR'; o.continuous = true; o.interimResults = true;
+    var base = g.dicho;
+    o.onresult = function (ev) {
+      var fin = '', prov = '';
+      for (var i = 0; i < ev.results.length; i++) { if (ev.results[i].isFinal) fin += ev.results[i][0].transcript; else prov += ev.results[i][0].transcript; }
+      g.dicho = (base + ' ' + fin).replace(/\s+/g, ' ').trim(); g.provisorio = prov.trim();
+      if (g.oye) vivo((g.dicho + ' ' + g.provisorio).trim());
+    };
+    o.onerror = function (ev) {
+      var er = ev && ev.error;
+      if (er === 'not-allowed' || er === 'service-not-allowed') { g.oye = false; vivo('El iPhone no deja pasar a texto acá. El audio se graba igual.'); }
+      else if (er === 'network') { g.oye = false; vivo('Sin señal no se pudo pasar a texto. El audio se graba igual.'); }
+    };
+    o.onend = function () { if (g.oyente === o) g.oyente = null; if (g.oye && g.rec.state === 'recording') arrancar(); };
+    try { o.start(); g.oyente = o; } catch (e) {}
+  })();
+}
+function pararTexto(g) {
+  if (g.parado) return; g.parado = true;
+  if (!g.oye && !g.oyente && !g.dicho) return;
+  g.oye = false; if (g.oyente) { try { g.oyente.stop(); } catch (e) {} }
+  // Espera un momento a que llegue lo último que se dijo y lo suma a la nota.
+  setTimeout(function () {
+    var t = (g.dicho + ' ' + g.provisorio).replace(/\s+/g, ' ').trim(), en = g.en; vivo('');
+    if (!t) return;
+    var ta = pila[pila.length - 1].p.enid === en.id ? $('nTexto') : null;
+    if (ta) en.texto = ta.value;
+    en.texto = (en.texto || '').replace(/\s+$/, '');
+    en.texto = (en.texto ? en.texto + '\n' : '') + t;
+    if (ta) ta.value = en.texto;
+    g.r.dirty = true; guardarRegsLocal(); guardarPapelera();
+    toast('Lo dicho quedó escrito en la nota');
+  }, 1200);
 }
 
 function achicar(file) {
@@ -1080,16 +1251,16 @@ function achicar(file) {
 }
 
 /* ================= Arranque ================= */
-function cortarGrabacion() { if (grabador && grabador.state === 'recording') { try { grabador.stop(); } catch (e) {} } }
-document.addEventListener('visibilitychange', function () { if (document.hidden) { cortarGrabacion(); escribir(LS_REGS, regs); } });
-window.addEventListener('pagehide', function () { cortarGrabacion(); escribir(LS_REGS, regs); });
+function alSalir() { if (cargado) { escribir(LS_REGS, regs); copiarRegs(); } }
+document.addEventListener('visibilitychange', function () { if (document.hidden) { cortarGrabacion(); alSalir(); } });
+window.addEventListener('pagehide', function () { cortarGrabacion(); alSalir(); });
 pila.push({ v: 'inicio', p: {} });
 if ('serviceWorker' in navigator) { navigator.serviceWorker.register('sw.js').catch(function () {}); navigator.serviceWorker.addEventListener('controllerchange', function () { actualizarBarra(); }); }
-abrirIDB().then(function () {
-  pintar();
+Promise.all([abrirIDB(), recuperarRegs()]).then(rescatarAudios).then(function () {
+  vaciarVieja(); pintar();
   if (navigator.storage && navigator.storage.persist) { try { navigator.storage.persist(); } catch (e) {} }
   var inf = abrirInformes().then(refrescarInformes);
-  traerDatos().then(revisarPerdidos).then(function () { pintar(); subir(); inf.then(function () { sincronizarInformes(); }); });
+  traerDatos().then(revisarPerdidos).then(function () { if (enInicio()) pintar(); subir(); inf.then(function () { sincronizarInformes(); }); });
 });
 })();
 </script>
