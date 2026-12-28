@@ -225,7 +225,7 @@ function vPapelera() {
 }
 
 /* ================= Grabación por partes ================= */
-// Mientras graba, cada 3 segundos queda guardado lo dicho. Si la app se cierra, al abrirla se arma el audio con esas partes.
+// Mientras graba, cada segundo queda guardado lo dicho. Si la app se cierra, al abrirla se arma el audio con esas partes.
 var LS_CAM = 'rec_camara', grab = null, rescatados = [];
 function partesDe(id) { return IDBKeyRange.bound(id + '|', id + '|~'); }
 function cerrarGrabacion(id) { return conSeg('readwrite', function (o) { o.delete('meta|' + id); return o.delete(partesDe(id)); }).catch(function () {}); }
@@ -664,7 +664,6 @@ function reflejarPendientes(p) {
 
 /* ================= Navegación ================= */
 var pila = [];
-var VOZ = window.SpeechRecognition || window.webkitSpeechRecognition || null, LS_TRANS = 'rec_transcribir';
 function ir(vista, params) { pila.push({ v: vista, p: params || {} }); pintar(); window.scrollTo(0, 0); }
 function volver() { var t = pila[pila.length - 1]; if (t && t.salir) { try { t.salir(); } catch (e) {} } pila.pop(); if (!pila.length) pila.push({ v: 'inicio', p: {} }); pintar(); }
 $('atras').onclick = volver; (function () { var x0 = null, y0 = 0; document.addEventListener('touchstart', function (e) { var t = e.touches[0], tag = (e.target.tagName || '').toLowerCase(); x0 = (e.touches.length === 1 && pila.length > 1 && t.clientX < window.innerWidth * 0.4 && tag !== 'textarea' && tag !== 'input' && tag !== 'select' && tag !== 'audio' && !(e.target.closest && e.target.closest('#hojas') && $('hojas').scrollWidth > $('hojas').clientWidth)) ? t.clientX : null; y0 = t.clientY; }, { passive: true }); document.addEventListener('touchend', function (e) { if (x0 === null) return; var t = e.changedTouches[0], dx = t.clientX - x0, dy = Math.abs(t.clientY - y0); x0 = null; if (dx > 80 && dy < dx * 0.5) volver(); }, { passive: true }); })();
@@ -1006,7 +1005,7 @@ function vNota(p, entrada) {
   h +=
     '<h2>Fotos</h2><div class="fila"><button class="btn crece" id="fCam">📷 Sacar foto</button><button class="btn crece" id="fGal">Elegir de la galería</button></div>' +
     '<div class="sub" style="margin-top:6px">Lo más seguro: sacala con la cámara del iPhone y elegila de la galería. Así te queda otra copia.</div><div class="fotos" id="fotos"></div><div class="sub" style="margin-top:6px">La ★ marca las fotos que van al informe.</div>' +
-    '<h2>Audio</h2><button class="btn" id="aRec">🎙 Grabar audio</button>' + (VOZ ? '<label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" id="aTrans" style="width:auto"' + (leer(LS_TRANS) === false ? '' : ' checked') + '> Pasar a texto mientras grabo</label><div class="sub" id="aVivo"></div>' : '') + '<div id="audios"></div>' +
+    '<h2>Audio</h2><button class="btn" id="aRec">🎙 Grabar audio</button><div class="sub" style="margin-top:6px">Queda guardado como audio. Si lo querés escrito, dictá en la nota con el micrófono del teclado.</div><div id="audios"></div>' +
     '<h2>Recomendaciones</h2><div id="recos"></div><button class="btn" id="rNueva">+ Agregar recomendación</button>' +
     '<button class="btn prim grande" id="nGuardar" style="margin-top:18px">' + (p.hoja ? 'Listo' : 'Guardar nota') + '</button>' +
     (p.hoja ? '<button class="btn grande" id="nEditarL">Editar lote (nombre, cultivos)</button><button class="btn rojo grande" id="nBorrar">Sacar lote de esta recorrida</button>' : '<button class="btn rojo grande" id="nBorrar">Borrar nota</button>');
@@ -1148,12 +1147,11 @@ function vNota(p, entrada) {
   }
   function botonGrabar() { var b = $('aRec'), si = !!(grab && grab.en === en); if (!b) return; b.classList.toggle('grabando', si); b.textContent = si ? '■ Parar' : '🎙 Grabar audio'; }
   pintarAudiosDe = { en: en, fn: pintarAudios };
-  if ($('aTrans')) $('aTrans').onchange = function () { escribir(LS_TRANS, this.checked); };
   $('aRec').onclick = function () {
     if (grab) { cortarGrabacion(); return; }
     if (!navigator.mediaDevices || !window.MediaRecorder) { toast('Grabar audio no anda acá. Dictá con el micrófono del teclado.'); return; }
     var n = en.adjuntos.filter(function (a) { return a.tipo === 'audio'; }).length + 1, aid = uid(), fin = hora().replace(':', '.') + ' audio ' + n + ' ' + aid.slice(-4) + '.';
-    grabar(r, en, { id: aid, tipo: 'audio', mime: '', subido: false }, function (ext) { return nombreAdj(fin + ext); }, !!($('aTrans') && $('aTrans').checked));
+    grabar(r, en, { id: aid, tipo: 'audio', mime: '', subido: false }, function (ext) { return nombreAdj(fin + ext); });
   };
   pintarAudios();
 }
@@ -1161,18 +1159,20 @@ function vNota(p, entrada) {
 /* ================= Grabar ================= */
 var pintarAudiosDe = null, pidiendoMic = false;
 function repintarAudios(en) { if (pintarAudiosDe && pintarAudiosDe.en === en) pintarAudiosDe.fn(); }
-function cortarGrabacion() { if (grab) { var g = grab; pararTexto(g); try { if (g.rec.state !== 'inactive') g.rec.stop(); } catch (e) {} } }
-function grabar(r, en, a, nombrar, conTexto) {
+function cortarGrabacion() { if (grab) { var g = grab; try { if (g.rec.state !== 'inactive') g.rec.stop(); } catch (e) {} } }
+function grabar(r, en, a, nombrar) {
   if (pidiendoMic) return; pidiendoMic = true;
   navigator.mediaDevices.getUserMedia({ audio: true }).then(function (s) {
     pidiendoMic = false;
     var top = pila[pila.length - 1];
     if (document.hidden || top.p.enid !== en.id) { s.getTracks().forEach(function (t) { t.stop(); }); return; }
     var mime = MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '';
-    var rec = mime ? new MediaRecorder(s, { mimeType: mime }) : new MediaRecorder(s);
+    // Calidad de voz: pesa menos y sube más rápido. Si el teléfono no la acepta, graba como siempre.
+    var op = mime ? { mimeType: mime } : {}, rec;
+    try { rec = new MediaRecorder(s, Object.assign({ audioBitsPerSecond: 64000 }, op)); } catch (e) { rec = new MediaRecorder(s, op); }
     var tipo = rec.mimeType || 'audio/mp4', trozos = [], cola;
     a.mime = tipo.split(';')[0]; a.nombre = nombrar(tipo.indexOf('webm') >= 0 ? 'webm' : 'm4a');
-    var g = { rec: rec, en: en, a: a, r: r, dicho: '', provisorio: '', oye: false }; grab = g;
+    var g = { rec: rec, en: en, a: a }; grab = g;
     var meta = JSON.parse(JSON.stringify({ cab: cabeza(r), enid: en.id, a: a, tipo: tipo }));
     cola = conSeg('readwrite', function (o) { return o.put(meta, 'meta|' + a.id); }).catch(function () {});
     rec.ondataavailable = function (ev) {
@@ -1182,7 +1182,7 @@ function grabar(r, en, a, nombrar, conTexto) {
     };
     rec.onstop = function () {
       if (grab === g) grab = null;
-      pararTexto(g); s.getTracks().forEach(function (t) { t.stop(); }); repintarAudios(en);
+      s.getTracks().forEach(function (t) { t.stop(); }); repintarAudios(en);
       if (!trozos.length) { cerrarGrabacion(a.id); alert('No se grabó nada. Probá de nuevo.'); return; }
       aDataUrl(new Blob(trozos, { type: tipo })).then(function (du) { return putAdj(a.id, du); }).then(function () {
         en.adjuntos.push(a); r.dirty = true; guardarRegsLocal(); guardarPapelera(); repintarAudios(en);
@@ -1190,52 +1190,9 @@ function grabar(r, en, a, nombrar, conTexto) {
         return cola.then(function () { if (!memAdj[a.id]) cerrarGrabacion(a.id); });
       }).catch(function () { alert('El audio no se pudo cerrar bien. Cerrá y abrí la app: se recupera solo.'); });
     };
-    rec.start(3000); repintarAudios(en);
-    if (conTexto) empezarTexto(g);
+    rec.start(1000); repintarAudios(en);
   }).catch(function () { pidiendoMic = false; toast('Falta permiso para el micrófono. Permitilo en Ajustes, Apps, Safari, Micrófono.'); });
 }
-// Pasa a texto lo que se dice mientras graba (reconocimiento de voz del iPhone). El audio se guarda igual.
-function vivo(t) { if ($('aVivo')) $('aVivo').textContent = t; }
-function empezarTexto(g) {
-  if (!VOZ) return;
-  g.oye = true;
-  (function arrancar() {
-    var o; try { o = new VOZ(); } catch (e) { return; }
-    o.lang = 'es-AR'; o.continuous = true; o.interimResults = true;
-    var base = g.dicho;
-    o.onresult = function (ev) {
-      var fin = '', prov = '';
-      for (var i = 0; i < ev.results.length; i++) { if (ev.results[i].isFinal) fin += ev.results[i][0].transcript; else prov += ev.results[i][0].transcript; }
-      g.dicho = (base + ' ' + fin).replace(/\s+/g, ' ').trim(); g.provisorio = prov.trim();
-      if (g.oye) vivo((g.dicho + ' ' + g.provisorio).trim());
-    };
-    o.onerror = function (ev) {
-      var er = ev && ev.error;
-      if (er === 'not-allowed' || er === 'service-not-allowed') { g.oye = false; vivo('El iPhone no deja pasar a texto acá. El audio se graba igual.'); }
-      else if (er === 'network') { g.oye = false; vivo('Sin señal no se pudo pasar a texto. El audio se graba igual.'); }
-    };
-    o.onend = function () { if (g.oyente === o) g.oyente = null; if (g.oye && g.rec.state === 'recording') arrancar(); };
-    try { o.start(); g.oyente = o; } catch (e) {}
-  })();
-}
-function pararTexto(g) {
-  if (g.parado) return; g.parado = true;
-  if (!g.oye && !g.oyente && !g.dicho) return;
-  g.oye = false; if (g.oyente) { try { g.oyente.stop(); } catch (e) {} }
-  // Espera un momento a que llegue lo último que se dijo y lo suma a la nota.
-  setTimeout(function () {
-    var t = (g.dicho + ' ' + g.provisorio).replace(/\s+/g, ' ').trim(), en = g.en; vivo('');
-    if (!t) return;
-    var ta = pila[pila.length - 1].p.enid === en.id ? $('nTexto') : null;
-    if (ta) en.texto = ta.value;
-    en.texto = (en.texto || '').replace(/\s+$/, '');
-    en.texto = (en.texto ? en.texto + '\n' : '') + t;
-    if (ta) ta.value = en.texto;
-    g.r.dirty = true; guardarRegsLocal(); guardarPapelera();
-    toast('Lo dicho quedó escrito en la nota');
-  }, 1200);
-}
-
 function achicar(file) {
   return new Promise(function (ok, mal) {
     var url = URL.createObjectURL(file); var img = new Image();

@@ -1,5 +1,5 @@
 // Guarda la app en el teléfono para que abra sin señal.
-var CACHE = 'recorridas-v2';
+var CACHE = 'recorridas-v3';
 var ARCHIVOS = ['./', 'index.html', 'manifest.webmanifest', 'upload-93a5dba87780732d.png', 'upload-f49221115924fad6.png', 'upload-73d579c65779d87d.png'];
 // El visor de PDF pesa casi 2 MB: si con señal floja no baja, la app se instala igual y el visor queda para después.
 var VISOR = ['pdf.min.mjs', 'pdf.worker.min.mjs'];
